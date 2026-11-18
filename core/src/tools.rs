@@ -481,6 +481,46 @@ fn definitions() -> Vec<Tool> {
             },
         },
         Tool {
+            name: "import_wallet_export",
+            description: "Restore a wallet from a ZIP written by export_wallet. The export key decrypts it; the new password encrypts the restored wallet. Blockchain, network and seed phrase (if the export has one) carry over, and the key is checked against the address recorded in the export. Provide exactly one of file or zip_base64.",
+            params: vec![
+                req(
+                    "wallet_name",
+                    Kind::Text,
+                    "Unique name for the restored wallet (case-insensitive, max 64 characters). It may differ from the name it was exported under.",
+                ),
+                req(
+                    "password",
+                    Kind::Text,
+                    "New password that will unlock the restored wallet (min 8 characters).",
+                ),
+                req(
+                    "encryption_key",
+                    Kind::Text,
+                    "The encryption_key used when the wallet was exported.",
+                ),
+                opt(
+                    "file",
+                    Kind::Text,
+                    "The export ZIP: a file name in the exports folder (e.g. \"demo-backup.zip\") or a path to the file.",
+                ),
+                opt(
+                    "zip_base64",
+                    Kind::Text,
+                    "The export ZIP's bytes in base64, instead of file.",
+                ),
+            ],
+            handler: |s, a| {
+                s.import_wallet_export(
+                    a.str("wallet_name")?,
+                    a.str("password")?,
+                    a.str("encryption_key")?,
+                    a.opt_str("file")?,
+                    a.opt_str("zip_base64")?,
+                )
+            },
+        },
+        Tool {
             name: "list_wallets",
             description: "List every wallet's name and blockchain. No password needed; addresses and balances stay hidden until a wallet is unlocked.",
             params: vec![],
@@ -1020,7 +1060,7 @@ fn definitions() -> Vec<Tool> {
         },
         Tool {
             name: "export_wallet",
-            description: "Export a wallet's seed phrase and private key to a ZIP file in the exports folder. The ZIP's content is encrypted with the given key using MetaMask's vault scheme (PBKDF2-SHA256 + AES-256-GCM). Never overwrites existing files.",
+            description: "Export a wallet's seed phrase and private key to a ZIP file in the exports folder. The ZIP's content is encrypted with the given key using MetaMask's vault scheme (PBKDF2-SHA256 + AES-256-GCM). Never overwrites existing files. Restore it with import_wallet_export.",
             params: vec![
                 wallet(),
                 req("password", Kind::Text, "The wallet's current password."),
@@ -1443,6 +1483,7 @@ mod tests {
             "get_info",
             "create_wallet",
             "import_wallet",
+            "import_wallet_export",
             "list_wallets",
             "rename_wallet",
             "delete_wallet",
@@ -1957,6 +1998,33 @@ mod tests {
             &tb,
             "import_wallet",
             &format!(r#"{{"wallet_name":"k","password":"long-enough-pw","private_key":"{key}"}}"#),
+        );
+        assert!(!err, "{}", body.to_json());
+        assert_eq!(
+            body.get("address").and_then(Value::as_str),
+            Some("0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf")
+        );
+    }
+
+    #[test]
+    fn export_then_import_export_through_tools() {
+        let (_f, tb) = toolbox_fixture();
+        let key = format!("0x{}01", "00".repeat(31));
+        call(
+            &tb,
+            "import_wallet",
+            &format!(r#"{{"wallet_name":"k","password":"long-enough-pw","private_key":"{key}"}}"#),
+        );
+        let (err, body) = call(
+            &tb,
+            "export_wallet",
+            r#"{"wallet_name":"k","password":"long-enough-pw","encryption_key":"export-key-123","file_name":"k.zip"}"#,
+        );
+        assert!(!err, "{}", body.to_json());
+        let (err, body) = call(
+            &tb,
+            "import_wallet_export",
+            r#"{"wallet_name":"k2","password":"other-password","encryption_key":"export-key-123","file":"k.zip"}"#,
         );
         assert!(!err, "{}", body.to_json());
         assert_eq!(

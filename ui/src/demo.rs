@@ -84,7 +84,7 @@ impl Engine {
                     .collect();
                 parse(&format!(r#"{{"wallets":[{}]}}"#, items.join(",")))
             }
-            "create_wallet" | "import_wallet" => {
+            "create_wallet" | "import_wallet" | "import_wallet_export" => {
                 let new = args
                     .get("wallet_name")
                     .and_then(Value::as_str)

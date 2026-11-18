@@ -1,4 +1,4 @@
-//! Writer for ZIP archives with "stored" (uncompressed) entries.
+//! Writer and reader for ZIP archives with "stored" (uncompressed) entries.
 
 use crate::crypto::hex;
 
@@ -109,9 +109,120 @@ pub fn build_zip(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn u16_at(data: &[u8], at: usize) -> Result<u16, String> {
+    data.get(at..at + 2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .ok_or_else(|| "zip archive is truncated".to_string())
+}
+
+fn u32_at(data: &[u8], at: usize) -> Result<u32, String> {
+    data.get(at..at + 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .ok_or_else(|| "zip archive is truncated".to_string())
+}
+
+/// Reads the contents of the entry `name` from a ZIP file. Only stored (uncompressed),
+/// unencrypted entries are supported, which is what `build_zip` writes; the CRC is checked.
+pub fn read_entry(archive: &[u8], name: &str) -> Result<Vec<u8>, String> {
+    if archive.len() < 22 {
+        return Err("not a zip archive".to_string());
+    }
+    // The end record sits at the end, possibly followed by a comment of up to 65535 bytes.
+    let lowest = archive.len().saturating_sub(22 + usize::from(u16::MAX));
+    let end = (lowest..=archive.len() - 22)
+        .rev()
+        .find(|&i| u32_at(archive, i) == Ok(END_SIG))
+        .ok_or("not a zip archive")?;
+    let count = usize::from(u16_at(archive, end + 10)?);
+    let mut at = usize::try_from(u32_at(archive, end + 16)?).map_err(|e| e.to_string())?;
+    for _ in 0..count {
+        if u32_at(archive, at)? != CENTRAL_HEADER_SIG {
+            return Err("zip central directory is corrupted".to_string());
+        }
+        let flags = u16_at(archive, at + 8)?;
+        let method = u16_at(archive, at + 10)?;
+        let crc = u32_at(archive, at + 16)?;
+        let packed = u32_at(archive, at + 20)? as usize;
+        let size = u32_at(archive, at + 24)? as usize;
+        let name_len = usize::from(u16_at(archive, at + 28)?);
+        let extra_len = usize::from(u16_at(archive, at + 30)?);
+        let comment_len = usize::from(u16_at(archive, at + 32)?);
+        let offset = u32_at(archive, at + 42)? as usize;
+        let entry_name = archive
+            .get(at + 46..at + 46 + name_len)
+            .ok_or("zip archive is truncated")?;
+        at += 46 + name_len + extra_len + comment_len;
+        if entry_name != name.as_bytes() {
+            continue;
+        }
+        if flags & 1 != 0 {
+            return Err("zip entry is password-protected, which is not supported".to_string());
+        }
+        if method != 0 || packed != size {
+            return Err(
+                "zip entry is compressed, which is not supported; use the file as it was exported"
+                    .to_string(),
+            );
+        }
+        if u32_at(archive, offset)? != LOCAL_HEADER_SIG {
+            return Err("zip entry header is corrupted".to_string());
+        }
+        let start = offset
+            + 30
+            + usize::from(u16_at(archive, offset + 26)?)
+            + usize::from(u16_at(archive, offset + 28)?);
+        let data = archive
+            .get(start..start + size)
+            .ok_or("zip archive is truncated")?;
+        if crc32(data) != crc {
+            return Err("zip entry is corrupted (checksum mismatch)".to_string());
+        }
+        return Ok(data.to_vec());
+    }
+    Err(format!("zip archive has no entry named '{name}'"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_back_what_it_writes() {
+        let zip = build_zip(&[("a.txt", b"hello"), ("b.json", b"{\"x\":1}")]).unwrap();
+        assert_eq!(read_entry(&zip, "b.json").unwrap(), b"{\"x\":1}");
+        assert_eq!(read_entry(&zip, "a.txt").unwrap(), b"hello");
+        assert!(read_entry(&zip, "c.txt").unwrap_err().contains("no entry"));
+        // A trailing archive comment is allowed.
+        let mut commented = zip.clone();
+        let end = commented.len() - 22;
+        commented[end + 20..end + 22].copy_from_slice(&3u16.to_le_bytes());
+        commented.extend_from_slice(b"hi!");
+        assert_eq!(read_entry(&commented, "a.txt").unwrap(), b"hello");
+    }
+
+    #[test]
+    fn rejects_damaged_or_unsupported_archives() {
+        assert!(read_entry(b"", "a").is_err());
+        assert!(read_entry(&[0u8; 100], "a").is_err());
+        let zip = build_zip(&[("a.txt", b"hello")]).unwrap();
+        let mut flipped = zip.clone();
+        let data = flipped.windows(5).position(|w| w == b"hello").unwrap();
+        flipped[data] ^= 1;
+        assert!(
+            read_entry(&flipped, "a.txt")
+                .unwrap_err()
+                .contains("checksum")
+        );
+        let mut deflated = zip.clone();
+        let central = zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        deflated[central + 10] = 8;
+        assert!(
+            read_entry(&deflated, "a.txt")
+                .unwrap_err()
+                .contains("compressed")
+        );
+        assert!(read_entry(&zip[..zip.len() - 30], "a.txt").is_err());
+    }
 
     #[test]
     fn crc32_known_values() {

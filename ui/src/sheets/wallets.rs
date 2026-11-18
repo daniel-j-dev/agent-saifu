@@ -8,10 +8,13 @@ use crate::model::{parse_balances, text};
 use crate::state::{AppState, Sheet};
 use crate::widgets::*;
 use agent_saifu_core::blockchain::Blockchain;
+use agent_saifu_core::crypto::base64;
+use agent_saifu_core::service::MAX_EXPORT_SIZE;
 
 fn refresh_wallets(state: AppState) {
     let backend = consume_context::<Backend>();
-    spawn(async move { state.refresh_wallets(&backend).await });
+    // Outlives the sheet, which usually closes right after asking.
+    dioxus::core::spawn_forever(async move { state.refresh_wallets(&backend).await });
 }
 
 #[component]
@@ -79,7 +82,12 @@ pub fn CreateSheet(import: bool) -> Element {
     let secret = use_secret();
     let password = use_secret();
     let confirm = use_secret();
+    // The chosen backup ZIP as base64 (its content is encrypted) and its file name.
+    let backup = use_signal(String::new);
+    let backup_name = use_signal(String::new);
+    let export_key = use_secret();
     let task = use_task();
+    let from_backup = import && *method.read() == "backup_zip";
 
     let parsed = Blockchain::parse(&chain.read()).unwrap_or(Blockchain::Ethereum);
     let networks: Vec<(String, String)> = network_choices(parsed)
@@ -111,20 +119,34 @@ pub fn CreateSheet(import: bool) -> Element {
             if !password_ok(&password.read()) || *password.read() != *confirm.read() {
                 return state.toast("Use matching passwords of at least 8 characters.");
             }
-            if import && secret.read().trim().is_empty() {
+            if import && !from_backup && secret.read().trim().is_empty() {
                 return state.toast("Enter the recovery phrase or private key to import.");
             }
+            if from_backup && backup.read().is_empty() {
+                return state.toast("Choose the backup ZIP file to import.");
+            }
+            if from_backup && export_key.read().is_empty() {
+                return state.toast("Enter the export encryption key of the backup.");
+            }
             let mut args = Args::new()
-                .text("blockchain", &chain.read())
                 .text("wallet_name", &wallet_name)
                 .text("password", &password.read());
-            if has_networks {
-                args = args.text("network", &network_value);
+            if from_backup {
+                args = args
+                    .text("encryption_key", &export_key.read())
+                    .text("zip_base64", &backup.read());
+            } else {
+                args = args.text("blockchain", &chain.read());
+                if has_networks {
+                    args = args.text("network", &network_value);
+                }
             }
-            if import {
+            if import && !from_backup {
                 args = args.text(&method.read(), secret.read().trim());
             }
-            let tool = if import {
+            let tool = if from_backup {
+                "import_wallet_export"
+            } else if import {
                 "import_wallet"
             } else {
                 "create_wallet"
@@ -138,6 +160,7 @@ pub fn CreateSheet(import: bool) -> Element {
                 wipe(secret);
                 wipe(password);
                 wipe(confirm);
+                wipe(export_key);
             });
         }
     };
@@ -170,10 +193,6 @@ pub fn CreateSheet(import: bool) -> Element {
                         if import { "Bring an existing wallet into Saifu." } else { "Create a wallet for the network you call home." }
                     }
                     Field { label: "Wallet name", value: name, placeholder: "e.g. Everyday wallet" }
-                    SelectField { label: "Blockchain", value: chain, options: chain_options() }
-                    if has_networks {
-                        SelectField { label: "Network", value: network, options: networks.clone() }
-                    }
                     if import {
                         SelectField {
                             label: "Import method",
@@ -181,8 +200,20 @@ pub fn CreateSheet(import: bool) -> Element {
                             options: vec![
                                 ("seed_phrase".to_string(), "24-word recovery phrase".to_string()),
                                 ("private_key".to_string(), "Private key".to_string()),
+                                ("backup_zip".to_string(), "Encrypted backup (ZIP)".to_string()),
                             ],
                         }
+                    }
+                    if !from_backup {
+                        SelectField { label: "Blockchain", value: chain, options: chain_options() }
+                        if has_networks {
+                            SelectField { label: "Network", value: network, options: networks.clone() }
+                        }
+                    }
+                    if from_backup {
+                        BackupPicker { backup, backup_name }
+                        Field { label: "Export encryption key", value: export_key, kind: "password", placeholder: "The key chosen when exporting" }
+                    } else if import {
                         div { class: "field",
                             label { r#for: "import-secret", "Recovery phrase or private key" }
                             textarea {
@@ -197,12 +228,53 @@ pub fn CreateSheet(import: bool) -> Element {
                     }
                     Field { label: "Password", value: password, kind: "password", placeholder: "At least 8 characters" }
                     Field { label: "Confirm password", value: confirm, kind: "password", placeholder: "Repeat password" }
-                    Notice { "This password encrypts the wallet on this device. It cannot be recovered, so keep it safe." }
-                    TaskStatus { task, label: "Encrypting your wallet — this takes a few seconds…" }
+                    if from_backup {
+                        Notice { "The backup's blockchain, network and recovery phrase are restored. This new password encrypts the wallet on this device and cannot be recovered." }
+                    } else {
+                        Notice { "This password encrypts the wallet on this device. It cannot be recovered, so keep it safe." }
+                    }
+                    TaskStatus { task, label: if from_backup { "Decrypting the backup and encrypting your wallet — this takes a few seconds…" } else { "Encrypting your wallet — this takes a few seconds…" } }
                     button { class: "primary", disabled: task.read().is_busy(), onclick: submit,
                         if import { "Import wallet" } else { "Create wallet" }
                     }
                 },
+            }
+        }
+    }
+}
+
+/// Picks an export ZIP and keeps its bytes as base64 for `import_wallet_export`.
+#[component]
+fn BackupPicker(backup: Signal<String>, backup_name: Signal<String>) -> Element {
+    let state = use_context::<AppState>();
+    let pick = move |e: FormEvent| {
+        let Some(file) = e.files().into_iter().next() else {
+            return;
+        };
+        if file.size() > MAX_EXPORT_SIZE as u64 {
+            return state.toast("That file is too large to be a Saifu backup.");
+        }
+        spawn(async move {
+            match file.read_bytes().await {
+                Ok(bytes) => {
+                    backup.set(base64::encode(&bytes));
+                    backup_name.set(file.name());
+                }
+                Err(_) => state.toast("Could not read that file."),
+            }
+        });
+    };
+    rsx! {
+        div { class: "field",
+            label { r#for: "import-backup", "Backup ZIP file" }
+            input {
+                id: "import-backup",
+                r#type: "file",
+                accept: ".zip,application/zip",
+                onchange: pick,
+            }
+            if !backup_name.read().is_empty() {
+                p { class: "sub hint", "Selected: {backup_name}" }
             }
         }
     }

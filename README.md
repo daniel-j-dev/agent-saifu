@@ -137,7 +137,7 @@ See [**spec.md**](spec.md) for every tool, the full security design, setup instr
 - **WalletConnect v2:** connect to any dapp (Ethereum, Sui or Solana), review the expected outcome of each request, then approve or reject it.
 - **No double payments:** signed transactions are recorded before broadcast, so a lost response is never paid twice.
 - **Minimal dependencies:** hashing, ABI, RLP, EIP-712, BIP32/39 and WalletConnect logic are implemented in-repo and tested against published vectors.
-- **Encrypted export:** back up a wallet as a ZIP protected with MetaMask's vault scheme.
+- **Encrypted export:** back up a wallet as a ZIP protected with MetaMask's vault scheme, and restore it with `import_wallet_export` (or the app's import screen).
 - **Optional app:** [`ui/`](ui) is a Dioxus app (desktop, Android, iOS) on top of the same wallet engine, for people who want to use the wallet themselves. It is a separate crate; the MCP server in `core/` works on its own.
 
 ## Disclaimer

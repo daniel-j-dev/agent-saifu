@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_saifu_core::json::Value;
+use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
 
 use crate::backend::{Args, Backend, FORGET, REFRESH, UNLOCK};
@@ -231,6 +232,7 @@ impl AppState {
 
     /// Reads the current wallet's balances again. Needs no password once the wallet has been
     /// unlocked in this session; a wallet that never was is sent to the unlock sheet instead.
+    /// One attempt only: a failure is shown and the user can press refresh again.
     pub fn refresh(mut self) {
         let Some(wallet) = self.current() else { return };
         if self.current_snapshot().is_none() {
@@ -242,7 +244,9 @@ impl AppState {
         }
         self.refreshing.set(true);
         let backend = consume_context::<Backend>();
-        spawn(async move {
+        // Not `spawn`: that ties the task to the calling screen, and a sheet that closes right
+        // after asking (picking a wallet, sending) would cancel it and leave the spinner on.
+        spawn_forever(async move {
             let args = Args::new().text("wallet_name", &wallet.name).build();
             match backend.call(REFRESH, args).await {
                 Ok(answer) => self.store_snapshot(parse_balances(&wallet.name, &answer)),
@@ -256,7 +260,7 @@ impl AppState {
     pub fn unlock_in_background(self, wallet: &str, password: &str) {
         let backend = consume_context::<Backend>();
         let (wallet, password) = (wallet.to_string(), password.to_string());
-        spawn(async move {
+        spawn_forever(async move {
             let args = Args::new()
                 .text("wallet_name", &wallet)
                 .text("password", &password)
@@ -272,7 +276,7 @@ impl AppState {
         self.snapshots.write().retain(|s| s.wallet != name);
         let backend = consume_context::<Backend>();
         let args = Args::new().text("wallet_name", name).build();
-        spawn(async move {
+        spawn_forever(async move {
             let _ = backend.call(FORGET, args).await;
         });
     }
@@ -280,7 +284,7 @@ impl AppState {
     pub fn toast(mut self, message: &str) {
         let id = TOAST_SEQ.fetch_add(1, Ordering::Relaxed);
         self.toast.set(Some((id, message.to_string())));
-        dioxus::core::spawn_forever(async move {
+        spawn_forever(async move {
             tokio::time::sleep(Duration::from_secs(3)).await;
             if self.toast.peek().as_ref().map(|t| t.0) == Some(id) {
                 self.toast.set(None);
@@ -359,6 +363,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::CallResult;
 
     #[test]
     fn describes_elapsed_time() {
@@ -368,5 +373,76 @@ mod tests {
         assert_eq!(ago(0, 7300), "2 h ago");
         assert_eq!(ago(0, 200_000), "2 d ago");
         assert_eq!(ago(500, 100), "Just now");
+    }
+
+    fn slow_balances(_tool: &str) -> CallResult {
+        std::thread::sleep(Duration::from_millis(100));
+        Ok(
+            agent_saifu_core::json::parse(r#"{"name":"w","address":"0xfresh","assets":[]}"#)
+                .unwrap(),
+        )
+    }
+
+    #[component]
+    fn Root() -> Element {
+        use_context_provider(|| Backend::answering(slow_balances));
+        let mut state = use_context_provider(AppState::new);
+        use_hook(|| {
+            state.wallets.set(Some(Ok(vec![WalletInfo {
+                name: "w".to_string(),
+                chain: agent_saifu_core::blockchain::Blockchain::Ethereum,
+            }])));
+            state.store_snapshot(Snapshot {
+                wallet: "w".to_string(),
+                address: "0xold".to_string(),
+                assets: vec![],
+                error: None,
+            });
+        });
+        let show = use_signal(|| true);
+        rsx! {
+            if show() {
+                ClosingSheet { show }
+            }
+        }
+    }
+
+    /// Starts a refresh and closes straight away, like picking a wallet in the wallet sheet.
+    #[component]
+    fn ClosingSheet(show: Signal<bool>) -> Element {
+        let state = use_context::<AppState>();
+        use_effect(move || {
+            state.refresh();
+            show.set(false);
+        });
+        rsx! {}
+    }
+
+    #[test]
+    fn refresh_finishes_after_the_screen_that_started_it_closes() {
+        use dioxus::dioxus_core::NoOpMutations;
+        let mut dom = VirtualDom::new(Root);
+        dom.rebuild_in_place();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut started = false;
+        loop {
+            dom.process_events();
+            dom.render_immediate(&mut NoOpMutations);
+            let (refreshing, address) = dom.in_scope(ScopeId::APP, || {
+                let s = consume_context::<AppState>();
+                let address = s.snapshots.peek().first().map(|s| s.address.clone());
+                (*s.refreshing.peek(), address)
+            });
+            started |= refreshing;
+            if started && !refreshing {
+                assert_eq!(address.as_deref(), Some("0xfresh"));
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the refresh never finished (started: {started})"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

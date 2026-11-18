@@ -53,6 +53,8 @@ pub use view::PublicView;
 pub const MAX_FAILED_ATTEMPTS: u32 = 5;
 pub const LOCKOUT: Duration = Duration::from_secs(60);
 pub const EXPORT_ENTRY_NAME: &str = "agent-saifu-wallet-export.json";
+/// Exports are a few kilobytes; anything far larger is refused unread.
+pub const MAX_EXPORT_SIZE: usize = 1024 * 1024;
 
 /// Slows down password guessing: after repeated failures a wallet is locked out for a while.
 #[derive(Default)]
@@ -495,6 +497,38 @@ impl WalletService {
         private_key: Option<&str>,
         network: Option<&str>,
     ) -> Result<Value, String> {
+        self.import_checked(
+            blockchain,
+            name,
+            password,
+            seed_phrase,
+            private_key,
+            network,
+            None,
+        )
+    }
+
+    /// Refuses to store a wallet whose derived address differs from `expected`.
+    fn check_expected_address(expected: Option<&str>, derived: &str) -> Result<(), String> {
+        match expected {
+            Some(e) if e != derived => Err(format!(
+                "the export's key gives address {derived}, not the {e} it records; the export is damaged"
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// `import_wallet_on`, optionally checking that the secret gives the `expected` address.
+    fn import_checked(
+        &self,
+        blockchain: &str,
+        name: &str,
+        password: &str,
+        seed_phrase: Option<&str>,
+        private_key: Option<&str>,
+        network: Option<&str>,
+        expected: Option<&str>,
+    ) -> Result<Value, String> {
         let chain = Blockchain::parse(blockchain)?;
         let name = validate_wallet_name(name)?;
         validate_password(password)?;
@@ -514,6 +548,7 @@ impl WalletService {
                     (None, Some(k)) => VaultContents::from_private_key(k)?,
                     _ => unreachable!("exactly one secret was checked above"),
                 };
+                Self::check_expected_address(expected, &to_checksum(&contents.address()?))?;
                 if self.store.exists(&name) {
                     return Err(format!("a wallet named '{name}' already exists"));
                 }
@@ -526,6 +561,7 @@ impl WalletService {
                     (None, Some(k)) => SuiVault::from_private_key(k, sui_network)?,
                     _ => unreachable!("exactly one secret was checked above"),
                 };
+                Self::check_expected_address(expected, &contents.address()?.to_string())?;
                 if self.store.exists(&name) {
                     return Err(format!("a wallet named '{name}' already exists"));
                 }
@@ -538,6 +574,7 @@ impl WalletService {
                     (None, Some(k)) => SolanaVault::from_private_key(k, solana_network)?,
                     _ => unreachable!("exactly one secret was checked above"),
                 };
+                Self::check_expected_address(expected, &contents.address()?)?;
                 if self.store.exists(&name) {
                     return Err(format!("a wallet named '{name}' already exists"));
                 }
@@ -550,6 +587,7 @@ impl WalletService {
                     (None, Some(k)) => BitcoinVault::from_private_key(k, bitcoin_network)?,
                     _ => unreachable!("exactly one secret was checked above"),
                 };
+                Self::check_expected_address(expected, &contents.address()?)?;
                 if self.store.exists(&name) {
                     return Err(format!("a wallet named '{name}' already exists"));
                 }
@@ -801,6 +839,111 @@ impl WalletService {
                 )),
             ),
         ]))
+    }
+
+    /// Restores a wallet from a ZIP written by `export_wallet`, given as a file (a bare file name
+    /// is looked up in the exports folder) or as base64 of its bytes. The export key decrypts it;
+    /// `password` encrypts the new wallet. Blockchain, network and seed phrase (if any) carry over.
+    pub fn import_wallet_export(
+        &self,
+        name: &str,
+        password: &str,
+        encryption_key: &str,
+        file: Option<&str>,
+        zip_base64: Option<&str>,
+    ) -> Result<Value, String> {
+        let name = validate_wallet_name(name)?;
+        validate_password(password)?;
+        if encryption_key.is_empty() {
+            return Err("encryption_key is required".to_string());
+        }
+        // Checked before the slow decryption; the import checks again before saving.
+        if self.store.exists(&name) {
+            return Err(format!("a wallet named '{name}' already exists"));
+        }
+        let archive = match (file, zip_base64) {
+            (Some(f), None) => self.read_export_file(f)?,
+            (None, Some(b)) => {
+                let b = b.trim();
+                if b.len() > MAX_EXPORT_SIZE / 3 * 4 + 4 {
+                    return Err("export is too large to be an agent-saifu export".to_string());
+                }
+                crate::crypto::base64::decode(b)
+                    .map_err(|_| "zip_base64 is not valid base64".to_string())?
+            }
+            _ => return Err("provide exactly one of file or zip_base64".to_string()),
+        };
+        let entry = zip::read_entry(&archive, EXPORT_ENTRY_NAME)
+            .map_err(|e| format!("not an agent-saifu export: {e}"))?;
+        let sealed = std::str::from_utf8(&entry)
+            .map_err(|e| e.to_string())
+            .and_then(|t| crate::json::parse(t).map_err(|e| e.0))
+            .and_then(|v| vault::EncryptedVault::from_json(&v))
+            .map_err(|e| format!("not an agent-saifu export: {e}"))?;
+        let plain = vault::decrypt(encryption_key, &sealed).map_err(|e| {
+            if e == vault::WRONG_PASSWORD {
+                "incorrect encryption key or corrupted export".to_string()
+            } else {
+                e
+            }
+        })?;
+        let text = std::str::from_utf8(plain.expose())
+            .map_err(|_| "export contents are not valid UTF-8".to_string())?;
+        let mut doc = crate::json::parse(text)
+            .map_err(|_| "export contents are not valid JSON".to_string())?;
+        let result = self.import_export_doc(&name, password, &doc);
+        doc.wipe();
+        result
+    }
+
+    fn read_export_file(&self, file: &str) -> Result<Vec<u8>, String> {
+        let path = if file.contains(['/', '\\']) {
+            std::path::PathBuf::from(file)
+        } else {
+            self.store.exports_dir()?.join(file)
+        };
+        let shown = path.to_string_lossy();
+        let meta = std::fs::metadata(&path).map_err(|e| format!("cannot open '{shown}': {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("'{shown}' is not a file"));
+        }
+        if meta.len() > MAX_EXPORT_SIZE as u64 {
+            return Err(format!(
+                "'{shown}' is too large to be an agent-saifu export"
+            ));
+        }
+        std::fs::read(&path).map_err(|e| format!("cannot read '{shown}': {e}"))
+    }
+
+    fn import_export_doc(&self, name: &str, password: &str, doc: &Value) -> Result<Value, String> {
+        let field = |key: &str| doc.get(key).and_then(Value::as_str);
+        if field("format") != Some("agent-saifu-wallet-export")
+            || doc.get("version").and_then(Value::as_u64) != Some(1)
+        {
+            return Err("unsupported export format".to_string());
+        }
+        let blockchain = field("blockchain").ok_or("export is missing 'blockchain'")?;
+        let (seed_phrase, private_key) = match field("mnemonic") {
+            Some(m) => (Some(m), None),
+            None => (
+                None,
+                Some(field("privateKey").ok_or("export is missing 'privateKey'")?),
+            ),
+        };
+        let result = self.import_checked(
+            blockchain,
+            name,
+            password,
+            seed_phrase,
+            private_key,
+            field("network"),
+            field("address"),
+        )?;
+        let exported_as = field("name").unwrap_or_default();
+        Ok(merge(
+            result,
+            vec![("exported_name", Value::str(exported_as))],
+        ))
     }
 
     // ---- networks -----------------------------------------------------------
@@ -2057,6 +2200,118 @@ mod tests {
         assert!(validate_export_file_name("ok-1_2.zip").is_ok());
         assert!(validate_export_file_name(&format!("{}.zip", "a".repeat(100))).is_err());
         assert!(validate_export_file_name("..zip").is_err());
+    }
+
+    #[test]
+    fn exports_import_back_on_every_chain() {
+        let f = fixture();
+        let key = "export-encryption-key";
+        let hex_key = "11".repeat(32);
+        let phrase = abandon_art();
+        let cases = [
+            ("ethereum", None, Some(phrase.as_str()), None),
+            ("sui", Some("testnet"), Some(phrase.as_str()), None),
+            ("solana", Some("devnet"), None, Some(hex_key.as_str())),
+            ("bitcoin", Some("signet"), None, Some(hex_key.as_str())),
+        ];
+        for (chain, network, seed, private_key) in cases {
+            let original = format!("{chain} original");
+            let made = f
+                .service
+                .import_wallet_on(chain, &original, PW, seed, private_key, network)
+                .unwrap();
+            let file = format!("{chain}.zip");
+            f.service
+                .export_wallet(&original, PW, key, Some(&file))
+                .unwrap();
+            let restored = format!("{chain} restored");
+            let out = f
+                .service
+                .import_wallet_export(&restored, "new-password-1", key, Some(&file), None)
+                .unwrap();
+            assert_eq!(str_field(&out, "address"), str_field(&made, "address"));
+            assert_eq!(
+                str_field(&out, "blockchain"),
+                str_field(&made, "blockchain")
+            );
+            assert_eq!(str_field(&out, "exported_name"), original);
+            assert_eq!(
+                f.service
+                    .view_seed_phrase(&restored, "new-password-1")
+                    .is_ok(),
+                seed.is_some(),
+                "{chain}"
+            );
+            if let Some(n) = network {
+                let networks = f
+                    .service
+                    .view_networks(&restored, "new-password-1")
+                    .unwrap();
+                assert!(networks.to_json().contains(n), "{chain}");
+            }
+        }
+    }
+
+    #[test]
+    fn importing_an_export_validates_its_input() {
+        let f = fixture();
+        f.service
+            .import_wallet("ethereum", "w", PW, Some(&abandon_art()), None)
+            .unwrap();
+        let key = "export-encryption-key";
+        let out = f
+            .service
+            .export_wallet("w", PW, key, Some("backup.zip"))
+            .unwrap();
+        let path = str_field(&out, "file");
+        let restore = |name: &str, k: &str, file: Option<&str>, b64: Option<&str>| {
+            f.service.import_wallet_export(name, PW, k, file, b64)
+        };
+        assert!(
+            restore("r", "wrong-export-key", Some("backup.zip"), None)
+                .unwrap_err()
+                .contains("incorrect encryption key")
+        );
+        assert!(
+            restore("W", key, Some("backup.zip"), None)
+                .unwrap_err()
+                .contains("already exists")
+        );
+        assert!(
+            restore("r", key, None, None)
+                .unwrap_err()
+                .contains("exactly one")
+        );
+        assert!(
+            restore("r", key, Some("missing.zip"), None)
+                .unwrap_err()
+                .contains("cannot open")
+        );
+        let not_zip = crate::crypto::base64::encode(b"hello");
+        assert!(
+            restore("r", key, None, Some(&not_zip))
+                .unwrap_err()
+                .contains("not an agent-saifu export")
+        );
+        assert!(
+            f.service
+                .import_wallet_export("r", "short", key, Some("backup.zip"), None)
+                .is_err()
+        );
+        let bytes = crate::crypto::base64::encode(&std::fs::read(path).unwrap());
+        let by_bytes = restore("from bytes", key, None, Some(&bytes)).unwrap();
+        let by_path = restore("from path", key, Some(path), None).unwrap();
+        assert_eq!(
+            str_field(&by_bytes, "address"),
+            str_field(&by_path, "address")
+        );
+        assert_eq!(
+            str_field(
+                &f.service.view_seed_phrase("from path", PW).unwrap(),
+                "seed_phrase"
+            ),
+            abandon_art()
+        );
     }
 
     #[test]

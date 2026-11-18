@@ -58,6 +58,20 @@ impl Backend {
         Backend { jobs, search_jobs }
     }
 
+    /// A backend whose every call is answered by `answer` on its own thread.
+    #[cfg(test)]
+    pub fn answering(answer: fn(&str) -> CallResult) -> Backend {
+        let jobs = spawn_worker("saifu-test", move |inbox| {
+            for job in inbox {
+                let _ = job.reply.send(answer(&job.name));
+            }
+        });
+        Backend {
+            search_jobs: jobs.clone(),
+            jobs,
+        }
+    }
+
     /// Runs one wallet tool. The arguments (which may hold a password) are wiped afterwards.
     pub async fn call(&self, name: &str, args: Value) -> CallResult {
         let (reply, answer) = oneshot::channel();

@@ -46,6 +46,7 @@ Four blockchains are supported: **Ethereum** (and EVM chains, selected per call 
 | `list_networks` | yes | yes | yes | yes | Sui and Solana: the one network the wallet is bound to. Bitcoin: the one network the wallet is bound to. |
 | `get_swap_quote`, `swap_tokens` | yes (OpenOcean) | yes (Cetus, mainnet) | yes (Jupiter, mainnet) | **no** | Sui and Solana: no `from_chain_id` / `to_chain_id`; Solana: no `to_address`. Sui takes an optional `gas_budget` and Solana an optional `priority_fee`. No aggregator serves native Bitcoin. |
 | `view_seed_phrase`, `view_private_key`, `export_wallet` | yes | yes | yes | yes | Sui keys are shown as `suiprivkey1...` (plus hex), Solana keys as the base58 keypair Phantom imports (plus hex). Bitcoin keys are shown as compressed WIF (plus hex). |
+| `import_wallet_export` | yes | yes | yes | yes | The blockchain and network come from the export. |
 | `read_smart_contract` | yes | **no** | **no** | **no** | Sui and Solana have no equivalent call-by-signature; Move calls and Solana instructions go through `sign_contract_transaction` |
 | `add_network`, `update_network`, `delete_network` | yes | **no** | **no** | **no** | a Sui or Solana wallet is bound to its one network (Solana has no layer 2s to add). A Bitcoin wallet is bound to its one network too. |
 | `add_token`, `remove_token` | yes | **no** | **no** | **no** | a Sui or Solana wallet lists every coin or token it holds automatically. Bitcoin has no tokens. |
@@ -78,6 +79,7 @@ A wallet given to a tool for another blockchain is refused with a clear message 
 - `swap_tokens` (same parameters plus optional min_receive) - swaps and broadcasts (Ethereum: OpenOcean; Sui: Cetus; Solana: Jupiter). Tokens are a contract address or `native`. If the sold token needs an approval, exactly the sold amount is approved first (a non-zero allowance is reset to zero first, as USDT requires) and confirmed before the swap is sent. `min_receive` is a safety floor: if the fresh quote's guaranteed minimum is lower, nothing is sent.
 - `view_seed_phrase`, `view_private_key` (wallet_name, password)
 - `export_wallet` (wallet_name, password, encryption_key, optional file_name) - writes a ZIP to `exports/` whose single entry (`agent-saifu-wallet-export.json`) is the seed phrase and private key encrypted with MetaMask's vault scheme under the given key. Never overwrites files. The ZIP itself has no ZIP password; the entry is a MetaMask-style vault (`{data, iv, salt, keyMetadata}`, PBKDF2-HMAC-SHA256 + AES-256-GCM). **To open it later you need only the ZIP and the `encryption_key` used when exporting.** The wallet's password is needed only to create the export, not to open it, and neither key is stored anywhere, so a lost `encryption_key` cannot be recovered. The key must be at least 12 characters.
+- `import_wallet_export` (wallet_name, password, encryption_key, file *or* zip_base64) - added by request; restores a wallet from a ZIP written by `export_wallet`. `file` is a file name in `exports/` (as given to `export_wallet`) or a path to the ZIP; `zip_base64` is the ZIP's bytes in base64 instead (the app uses it). `encryption_key` is the key used when exporting; `wallet_name` and `password` are the restored wallet's new name and password (the export's old wallet password is not needed). The blockchain, network and seed phrase (if the export has one; otherwise the private key) carry over, and the key must give the address recorded in the export. Only unmodified exports are read (stored entries, at most 1 MiB). The response also names the wallet it was exported as (`exported_name`).
 - `revoke_token_approval` (wallet_name, chain_id, password, token, spender) - useful for revoking smart-contract token approvals (sets the ERC-20 allowance to zero).
 - `wc_pair` (uri, optional wait_seconds) - added by request; connects to any dapp over WalletConnect v2, Ethereum, Sui or Solana (not Bitcoin). Give it the `wc:` URI the dapp shows. It waits for the dapp's session proposal and returns what the dapp asks for (chains, methods, whether this wallet can satisfy it). Nothing is shared until the proposal is approved. No wallet is unlocked.
 - `wc_list_proposals`, `wc_reject_session` (proposal_id) - waiting connection proposals; decline one.
@@ -340,6 +342,12 @@ Writes `$AGENT_SAIFU_HOME/exports/demo-backup.zip` (existing files are never ove
 
 ```bash
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"export_wallet","arguments":{"wallet_name":"Demo","password":"demo-password-123","encryption_key":"my-export-encryption-key","file_name":"demo-backup.zip"}}}' | cargo run -q
+```
+
+Restore that export as a new wallet with its own password (the address and seed phrase are the same as Demo's):
+
+```bash
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"import_wallet_export","arguments":{"wallet_name":"Demo restored","password":"restored-password-1","encryption_key":"my-export-encryption-key","file":"demo-backup.zip"}}}' | cargo run -q
 ```
 
 ### Balances, fees and reading the chain

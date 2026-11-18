@@ -49,7 +49,7 @@ Wherever this file says "ask the user" or "when the user says to approve", an op
 | Task | Tools |
 |---|---|
 | See wallets | `list_wallets` (no password) |
-| Create or import | `create_wallet` (`blockchain` = `ethereum`, `sui`, `solana` or `bitcoin`, optional Sui, Solana or Bitcoin `network`), `import_wallet` |
+| Create or import | `create_wallet` (`blockchain` = `ethereum`, `sui`, `solana` or `bitcoin`, optional Sui, Solana or Bitcoin `network`), `import_wallet`, `import_wallet_export` (restore a ZIP from `export_wallet`) |
 | Address and balances | `get_wallet_address`, `get_wallet_balances` |
 | Send | `send_asset` (`asset` = `native` (the only Bitcoin asset), an ERC-20 address, a Sui coin type like `0x2::sui::SUI`, or a Solana token mint address; Bitcoin also takes optional `fee_rate` or `confirmation_target`; Solana optional `priority_fee`; Sui optional `gas_budget`) |
 | Swap | `get_swap_quote`, then `swap_tokens` (OpenOcean on Ethereum, Jupiter on Solana mainnet, Cetus on Sui mainnet) |
@@ -83,6 +83,7 @@ Notes that save time:
   - Operated agent: show the key to the user once and tell them to save it in a password manager, because they need it to open the backup. Tell them where the ZIP is.
   - Autonomous agent: put the key in your secret store (not next to the ZIP, not in logs, prompts, transcripts or version control), and record where the ZIP and the key are.
 - To open the backup later you need only the ZIP and the key, not the wallet password. Never reuse the key for anything else, and use a fresh key for each export.
+- To restore it, call `import_wallet_export` with the ZIP (`file`: its name in the exports folder or a path), the export key, and a new wallet name and password. The blockchain, network and seed phrase come back with it. Restoring the ZIP under a new name is also a good way to check that a backup works.
 
 **Autonomous agents own their wallets' recovery material.** Unless your principal instructs otherwise, keeping up with the backup, private key, seed phrase and passwords of every wallet you create, import or operate is your job, and no one else will do it for you. If you lose them, the funds may be gone for good. For each wallet:
 

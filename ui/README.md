@@ -20,7 +20,7 @@ Wallets are stored in `$AGENT_SAIFU_HOME` (default `~/.agent-saifu`, the same pl
 
 | Area | Where |
 |---|---|
-| Create, import, switch, rename, remove wallets | Wallet pill / ▦ button, Settings → Manage wallets |
+| Create, import (recovery phrase, private key or encrypted backup ZIP), switch, rename, remove wallets | Wallet pill / ▦ button, Settings → Manage wallets |
 | Unlock to see address and balances | Wallet tab (◉ / ⊘) |
 | Send (with review and simulation first), receive (QR), asset details | Wallet tab |
 | Swap with token search, route, fees and minimum received shown before approval, slippage setting | Swap tab |
@@ -88,6 +88,13 @@ dx bundle --release --platform android --no-default-features --features mobile
 The mobile builds have not been run on a device in this repository's CI yet.
 
 ## Build it
+
+Fedora Atomic Dependencies (convert to whatever distro you have)
+
+Note: Fuse is so you can run it
+```bash
+sudo rpm-ostree install fuse fuse-libs webkit2gtk4.1
+```
 
 AppImage
 ```bash
