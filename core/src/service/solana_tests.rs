@@ -447,7 +447,7 @@ fn create_returns_the_address_and_network_but_no_secrets() {
 }
 
 #[test]
-fn wallets_can_be_bound_to_devnet_or_testnet_and_networks_are_validated() {
+fn wallets_can_start_on_devnet_or_testnet_and_networks_are_validated() {
     let f = build(world());
     for (name, network) in [("d", "devnet"), ("t", "testnet"), ("m", "mainnet-beta")] {
         let v = f
@@ -657,6 +657,50 @@ fn the_node_must_serve_the_wallets_cluster() {
     let err = f.service.solana_balances("w", PW).unwrap_err();
     assert!(err.contains("does not serve Solana mainnet-beta"), "{err}");
     assert_eq!(f.mock.methods(), ["getGenesisHash"]);
+}
+
+#[test]
+fn switching_the_cluster_is_saved_and_keeps_the_address() {
+    let f = build_with(world(), SendMode::Accept, DEVNET_GENESIS, |s| s, |m| m);
+    import(&f);
+    let out = f.service.switch_network("w", PW, "devnet").unwrap();
+    assert_eq!(text(&out, &["previous_network"]), "mainnet");
+    assert_eq!(text(&out, &["network"]), "devnet");
+    let v = f.service.solana_balances("w", PW).unwrap();
+    assert_eq!(text(&v, &["network", "name"]), "devnet");
+    assert_eq!(text(&v, &["address"]), owner_text());
+    let networks = f.service.view_networks("w", PW).unwrap();
+    let marked: Vec<_> = items(&networks, &["networks"])
+        .iter()
+        .filter(|n| field(n, &["current"]) == &Value::Bool(true))
+        .map(|n| text(n, &["name"]).to_string())
+        .collect();
+    assert_eq!(marked, ["devnet"]);
+    let err = f.service.switch_network("w", PW, "localnet").unwrap_err();
+    assert!(err.contains("unsupported Solana network"), "{err}");
+    // Back on mainnet, the devnet node is refused and nothing can be sent through it.
+    f.service.switch_network("w", PW, "mainnet-beta").unwrap();
+    let err = f
+        .service
+        .solana_send_asset("w", PW, "native", &key_text(7), "1")
+        .unwrap_err();
+    assert!(err.contains("does not serve Solana mainnet-beta"), "{err}");
+    assert!(f.world.borrow().sent.is_empty());
+}
+
+#[test]
+fn a_cluster_named_for_one_call_is_not_remembered() {
+    let f = build_with(world(), SendMode::Accept, DEVNET_GENESIS, |s| s, |m| m);
+    import(&f);
+    let sent = f
+        .service
+        .on_network("w", PW, "devnet", |s| {
+            s.solana_send_asset("w", PW, "native", &key_text(7), "1")
+        })
+        .unwrap();
+    assert_eq!(text(&sent, &["network"]), "devnet");
+    assert_eq!(f.world.borrow().sent.len(), 1);
+    assert!(f.service.solana_balances("w", PW).is_err());
 }
 
 #[test]

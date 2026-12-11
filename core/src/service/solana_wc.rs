@@ -107,7 +107,7 @@ impl WalletService {
         let chain = request.solana_chain.clone().unwrap_or_default();
         if !vault.network.matches_chain(&chain) {
             return Err(format!(
-                "this request is for {}, but this wallet is on {}",
+                "this request is for {}, but this wallet is on {}; use switch_network, or pass 'network' for this call",
                 crate::eth::explorer::sanitize_text_max(&chain, 50),
                 vault.network.chain_name()
             ));

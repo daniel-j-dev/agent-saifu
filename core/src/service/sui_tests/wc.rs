@@ -18,6 +18,10 @@ struct Wc {
 }
 
 fn wc() -> Wc {
+    wc_with(import)
+}
+
+fn wc_with(import: impl FnOnce(&Fx)) -> Wc {
     let relay = Rc::new(MockRelay::default());
     let manager = WcManager::new(relay.clone()).with_settle_wait(Duration::ZERO);
     let f = build(node(&[(1, 5_000_000_000)], 0), |s| {
@@ -40,7 +44,11 @@ impl Wc {
 
     /// Connects the dapp; returns the settle message the dapp received.
     fn connect(&mut self) -> Value {
-        self.propose(SUI_ASK, "{}");
+        self.connect_with(SUI_ASK)
+    }
+
+    fn connect_with(&mut self, ask: &str) -> Value {
+        self.propose(ask, "{}");
         self.f
             .service
             .wc_approve_session_sui(PROPOSAL_ID, "w", PW)
@@ -119,9 +127,8 @@ fn connecting_grants_the_wallets_network_and_shares_its_accounts() {
     let account = &accounts.as_array().unwrap()[0];
     assert_eq!(text(account, &["address"]), wallet_address());
     let pubkey = base64::decode(text(account, &["pubkey"])).unwrap();
-    let key = vault().signer().unwrap().public_key();
-    assert_eq!(pubkey[0], 0);
-    assert_eq!(&pubkey[1..], key.as_bytes());
+    assert_eq!((pubkey.len(), pubkey[0]), (33, 0));
+    assert_eq!(pubkey, vault().signer().unwrap().flagged_public_key());
     let listed = w.f.service.wc_list_sessions().unwrap();
     let session = &field(&listed, &["sessions"]).as_array().unwrap()[0];
     assert_eq!(
@@ -247,6 +254,48 @@ fn a_failing_dry_run_is_never_submitted() {
 }
 
 #[test]
+fn a_testnet_dapp_cannot_get_a_mainnet_transaction_signed() {
+    let relay = Rc::new(MockRelay::default());
+    let manager = WcManager::new(relay.clone()).with_settle_wait(Duration::ZERO);
+    // Testnet does not have the mainnet coins the transaction spends.
+    let testnet = SuiMock::new()
+        .data(
+            "chainIdentifier",
+            &format!(r#"{{"chainIdentifier":"{TESTNET}"}}"#),
+        )
+        .errors("simulateTransaction", "object not found")
+        .extend(node(&[], 0));
+    let f = build(testnet, |s| s.with_walletconnect(manager));
+    import(&f);
+    f.service.switch_network("w", PW, "testnet").unwrap();
+    let mut w = Wc {
+        f,
+        relay,
+        dapp: Dapp::new(),
+    };
+    w.connect_with(&SUI_ASK.replace("mainnet", "testnet"));
+    let bytes = tx::encode(&own_transaction(5_000_000)).unwrap();
+    w.request(
+        40,
+        "sui:testnet",
+        "sui_signTransaction",
+        &tx_params(&bytes, &wallet_address()),
+    );
+    let review = w.f.service.wc_review_request_sui(40, "w", PW).unwrap();
+    assert_eq!(
+        field(&review, &["simulation_succeeded"]),
+        &Value::Bool(false)
+    );
+    let err = w.f.service.wc_approve_request_sui(40, "w", PW).unwrap_err();
+    assert!(
+        err.contains("not signing") && err.contains("testnet"),
+        "{err}"
+    );
+    assert!(w.relay.take_published().is_empty());
+    assert_eq!(w.pending(), 1, "the request stays open to be rejected");
+}
+
+#[test]
 fn personal_messages_are_signed_as_text_with_the_personal_intent() {
     let mut w = wc();
     w.connect();
@@ -295,6 +344,32 @@ fn requests_for_another_network_or_method_never_reach_the_agent() {
     w.request(18, "sui:mainnet", "sui_nope", "{}");
     assert_eq!(w.pending(), 0);
     assert!(w.answer().get("error").is_some());
+}
+
+#[test]
+fn a_connected_dapp_keeps_its_network_when_the_wallet_switches() {
+    let mut w = wc();
+    w.connect();
+    w.f.service.switch_network("w", PW, "testnet").unwrap();
+    w.request(
+        30,
+        "sui:mainnet",
+        "sui_signPersonalMessage",
+        &format!(r#"{{"message":"aGk=","address":"{}"}}"#, wallet_address()),
+    );
+    let err = w.f.service.wc_approve_request_sui(30, "w", PW).unwrap_err();
+    assert!(
+        err.contains("sui:mainnet") && err.contains("switch_network"),
+        "{err}"
+    );
+    assert!(w.relay.take_published().is_empty());
+    // Naming the request's own chain answers it, like chain_id does for Ethereum.
+    w.f.service
+        .on_network("w", PW, "sui:mainnet", |s| {
+            s.wc_approve_request_sui(30, "w", PW)
+        })
+        .unwrap();
+    assert!(w.answer().get("result").is_some());
 }
 
 #[test]
@@ -446,4 +521,35 @@ fn a_serialized_transaction_from_another_sender_is_refused() {
     w.request(15, "sui:mainnet", "sui_signTransaction", &params);
     let err = w.f.service.wc_review_request_sui(15, "w", PW).unwrap_err();
     assert!(err.contains("sender is not this wallet"), "{err}");
+}
+
+#[test]
+fn a_post_quantum_wallet_shares_its_key_and_signs_for_the_dapp() {
+    let mut w = wc_with(|f| {
+        super::post_quantum::import_pq(f);
+    });
+    let settle = w.connect();
+    let props = text(
+        settle.get("params").unwrap(),
+        &["sessionProperties", "sui_getAccounts"],
+    );
+    let accounts = json::parse(props).unwrap();
+    let account = &accounts.as_array().unwrap()[0];
+    let pubkey = base64::decode(text(account, &["pubkey"])).unwrap();
+    assert_eq!((pubkey.len(), pubkey[0]), (1953, 0x07));
+
+    let address = text(account, &["address"]).to_string();
+    let message = base64::encode(b"Hello Sui");
+    w.request(
+        30,
+        "sui:mainnet",
+        "sui_signPersonalMessage",
+        &format!(r#"{{"message":"{message}","address":"{address}"}}"#),
+    );
+    w.f.service.wc_approve_request_sui(30, "w", PW).unwrap();
+    let answer = w.answer();
+    let signature = text(answer.get("result").unwrap(), &["signature"]);
+    let bytes = base64::decode(signature).unwrap();
+    assert_eq!((bytes.len(), bytes[0]), (5262, 0x07));
+    assert_eq!(&bytes[1 + 3309..], &pubkey[1..]);
 }

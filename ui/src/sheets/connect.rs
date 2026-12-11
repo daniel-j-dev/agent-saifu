@@ -263,6 +263,7 @@ pub fn ProposalSheet(id: String) -> Element {
                     agent_saifu_core::json::Value::Array(extra),
                 );
             }
+            args = args.opt("network", &state.call_network(&chosen));
             let dapp = proposal.dapp.title();
             run_tool(approve, "wc_approve_session", args.build(), move |_| {
                 state.log(

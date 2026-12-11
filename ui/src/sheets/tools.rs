@@ -130,7 +130,11 @@ pub fn ContractSheet() -> Element {
                     .text("data", data.read().trim())
                     .opt("value", &value.read())
             } else {
+                // What was simulated is what gets signed, on the same network.
+                let network = reviewed_network(&simulate.read())
+                    .unwrap_or_else(|| state.call_network(&wallet));
                 base.text("transaction_bytes", data.read().trim())
+                    .opt("network", &network)
             }
         }
     };
@@ -335,6 +339,7 @@ pub fn LookupSheet() -> Element {
             .text("wallet_name", &name)
             .text("password", &password.read())
             .opt_int("chain_id", chain)
+            .opt("network", &state.call_network(&wallet))
             .text("transaction_hash", hash.read().trim())
             .build();
         run_tool(task, "get_transaction", args, move |_| wipe(password));

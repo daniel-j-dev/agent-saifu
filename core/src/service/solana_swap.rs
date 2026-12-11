@@ -134,7 +134,7 @@ impl WalletService {
         require_balance: bool,
     ) -> Result<SwapPlan, String> {
         if p.from_chain_id != 0 || p.to_chain_id != 0 {
-            return Err("from_chain_id and to_chain_id are Ethereum parameters; a Solana wallet swaps on the one cluster it is bound to".to_string());
+            return Err("from_chain_id and to_chain_id are Ethereum parameters; a Solana wallet swaps on mainnet and needs neither".to_string());
         }
         if p.to_address.is_some() {
             return Err("'to_address' is not supported for Solana swaps: the bought tokens always arrive in this wallet".to_string());
@@ -142,7 +142,7 @@ impl WalletService {
         let priority_fee = parse_priority_option(p.priority_fee.as_deref())?;
         if !s.network.is_mainnet() {
             return Err(format!(
-                "Jupiter swaps are only available on Solana mainnet; this wallet is bound to {}",
+                "Jupiter swaps are only available on Solana mainnet; this call is on {}; use switch_network, or pass network \"mainnet\" for this call",
                 s.network.id()
             ));
         }

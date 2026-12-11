@@ -99,7 +99,26 @@ pub fn supports_walletconnect(chain: Blockchain) -> bool {
     chain != Blockchain::Bitcoin
 }
 
-/// The networks a new wallet can be bound to (Ethereum wallets choose a chain per call instead).
+/// Sui and Solana addresses work on every network of their chain, so those wallets can switch.
+/// A Bitcoin wallet stays on the network it was created for.
+pub fn can_switch_network(chain: Blockchain) -> bool {
+    matches!(chain, Blockchain::Sui | Blockchain::Solana)
+}
+
+/// `Testnet` for `testnet`; unknown names stay as they are.
+pub fn network_label(chain: Blockchain, network: &str) -> &str {
+    network_choices(chain)
+        .iter()
+        .find(|(id, _)| *id == network)
+        .map_or(network, |(_, label)| label)
+}
+
+/// Whether coins on this network are only for testing. Empty means not known yet.
+pub fn is_test_network(network: &str) -> bool {
+    !matches!(network, "" | "mainnet")
+}
+
+/// The networks a new wallet can start on (Ethereum wallets choose a chain per call instead).
 pub fn network_choices(chain: Blockchain) -> &'static [(&'static str, &'static str)] {
     match chain {
         Blockchain::Ethereum => &[],
@@ -113,6 +132,72 @@ pub fn network_choices(chain: Blockchain) -> &'static [(&'static str, &'static s
             ("testnet", "Testnet4"),
             ("signet", "Signet"),
         ],
+    }
+}
+
+/// How a wallet is being added; it decides which signature type is the default.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AddBy {
+    Create,
+    Phrase,
+    PrivateKey,
+}
+
+/// The `signature_scheme` choices when adding a wallet, the default first; empty when the
+/// blockchain has only one. New wallets are post-quantum, but existing phrases are mostly
+/// standard ones. An empty value leaves the argument out, so that a key which names its own
+/// scheme decides.
+pub fn scheme_choices(chain: Blockchain, by: AddBy) -> &'static [(&'static str, &'static str)] {
+    const STANDARD: (&str, &str) = ("ed25519", "Standard (Ed25519)");
+    const POST_QUANTUM: (&str, &str) = ("mldsa65", "Post-quantum (ML-DSA-65) · Beta");
+    match (chain, by) {
+        (Blockchain::Sui, AddBy::Create) => &[POST_QUANTUM, STANDARD],
+        (Blockchain::Sui, AddBy::Phrase) => &[STANDARD, POST_QUANTUM],
+        (Blockchain::Sui, AddBy::PrivateKey) => {
+            &[("", "Detect from the key"), STANDARD, POST_QUANTUM]
+        }
+        _ => &[],
+    }
+}
+
+/// The picked value if it is (still) one of the choices, otherwise the first choice.
+pub fn valid_choice(choices: &[(&str, &str)], picked: Option<&str>) -> String {
+    choices
+        .iter()
+        .find(|(v, _)| Some(*v) == picked)
+        .or(choices.first())
+        .map(|(v, _)| v.to_string())
+        .unwrap_or_default()
+}
+
+/// What to note down next to a Sui wallet's recovery phrase: the words alone do not say which
+/// type of wallet they open.
+pub fn restore_hint(chain: Blockchain, post_quantum: bool) -> Option<&'static str> {
+    match (chain, post_quantum) {
+        (Blockchain::Sui, true) => Some(
+            "This is a Post-quantum (ML-DSA-65) wallet. Write that down with the words. To restore it, choose that wallet type: restored as Standard, the same words open a different, empty address.",
+        ),
+        (Blockchain::Sui, false) => Some(
+            "This is a Standard (Ed25519) wallet. Choose that wallet type to restore it: as Post-quantum, the same words open a different, empty address.",
+        ),
+        _ => None,
+    }
+}
+
+pub const BETA_HINT: &str = "Beta: the library that makes these signatures has not been independently audited yet. Choose Standard for large balances if you prefer long-proven code.";
+
+/// Badge text and its explanation.
+pub fn quantum_label(post_quantum: bool) -> (&'static str, &'static str) {
+    if post_quantum {
+        (
+            "Post-quantum safe",
+            "This wallet signs with ML-DSA-65, which quantum computers are not expected to break.",
+        )
+    } else {
+        (
+            "Not post-quantum safe",
+            "This wallet's signatures could be forged by a large quantum computer. None exists today.",
+        )
     }
 }
 
@@ -322,6 +407,86 @@ mod tests {
         assert!(password_ok("12345678"));
         assert!(!password_ok("1234567"));
         assert!(password_ok("pässwörd"));
+    }
+
+    #[test]
+    fn only_sui_offers_a_signature_scheme_and_new_wallets_default_to_post_quantum() {
+        use agent_saifu_core::signature_scheme::SignatureScheme;
+        for by in [AddBy::Create, AddBy::Phrase, AddBy::PrivateKey] {
+            for chain in [
+                Blockchain::Ethereum,
+                Blockchain::Solana,
+                Blockchain::Bitcoin,
+            ] {
+                assert!(scheme_choices(chain, by).is_empty());
+            }
+            // Both types can always be picked, and the wallet accepts every offered value.
+            let offered: Vec<&str> = scheme_choices(Blockchain::Sui, by)
+                .iter()
+                .map(|(v, _)| *v)
+                .filter(|v| !v.is_empty())
+                .collect();
+            assert!(offered.contains(&"ed25519") && offered.contains(&"mldsa65"));
+            assert!(offered.iter().all(|v| SignatureScheme::parse(v).is_ok()));
+        }
+        let first = |by| scheme_choices(Blockchain::Sui, by)[0].0;
+        assert_eq!(
+            first(AddBy::Create),
+            SignatureScheme::for_new_wallet(Blockchain::Sui).id()
+        );
+        assert_eq!(first(AddBy::Phrase), "ed25519");
+        assert_eq!(first(AddBy::PrivateKey), "");
+    }
+
+    #[test]
+    fn a_choice_that_no_longer_applies_falls_back_to_the_default() {
+        let create = scheme_choices(Blockchain::Sui, AddBy::Create);
+        assert_eq!(valid_choice(create, None), "mldsa65");
+        assert_eq!(valid_choice(create, Some("ed25519")), "ed25519");
+        assert_eq!(valid_choice(create, Some("")), "mldsa65");
+        let key = scheme_choices(Blockchain::Sui, AddBy::PrivateKey);
+        assert_eq!(valid_choice(key, None), "");
+        assert_eq!(valid_choice(&[], Some("mldsa65")), "");
+    }
+
+    #[test]
+    fn the_restore_hint_names_the_type_as_the_import_form_does() {
+        for (value, label) in scheme_choices(Blockchain::Sui, AddBy::Phrase) {
+            let hint = restore_hint(Blockchain::Sui, *value == "mldsa65").unwrap();
+            let name = label.trim_end_matches(" · Beta");
+            assert!(
+                hint.starts_with(&format!("This is a {name} wallet")),
+                "{hint}"
+            );
+        }
+        assert_eq!(restore_hint(Blockchain::Solana, false), None);
+    }
+
+    #[test]
+    fn the_badge_says_whether_a_wallet_is_safe() {
+        assert_eq!(quantum_label(true).0, "Post-quantum safe");
+        for by in [AddBy::Create, AddBy::Phrase, AddBy::PrivateKey] {
+            for (value, label) in scheme_choices(Blockchain::Sui, by) {
+                assert_eq!(label.contains("Beta"), *value == "mldsa65", "{label}");
+            }
+        }
+        assert!(quantum_label(false).0.starts_with("Not "));
+    }
+
+    #[test]
+    fn only_sui_and_solana_wallets_switch_networks() {
+        assert!(can_switch_network(Blockchain::Sui) && can_switch_network(Blockchain::Solana));
+        assert!(!can_switch_network(Blockchain::Ethereum));
+        assert!(!can_switch_network(Blockchain::Bitcoin));
+    }
+
+    #[test]
+    fn test_networks_are_named_and_told_from_mainnet() {
+        assert_eq!(network_label(Blockchain::Sui, "testnet"), "Testnet");
+        assert_eq!(network_label(Blockchain::Bitcoin, "testnet"), "Testnet4");
+        assert_eq!(network_label(Blockchain::Ethereum, ""), "");
+        assert!(is_test_network("testnet") && is_test_network("devnet"));
+        assert!(!is_test_network("mainnet") && !is_test_network(""));
     }
 
     #[test]

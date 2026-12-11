@@ -2,18 +2,24 @@
 //! No keys exist, nothing touches the network and any password of 8+ characters is accepted.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use agent_saifu_core::json::{self, Value};
 
-use crate::backend::{CallResult, FORGET, REFRESH, TOKEN_SEARCH, UNLOCK};
+use crate::backend::{
+    CallResult, FORGET, IMAGE, OBJECTS, REFRESH, SWITCH_NETWORK, TOKEN_ICONS, TOKEN_SEARCH, UNLOCK,
+};
 use crate::tokens::{Hit, hits_value, rank};
 
 pub struct Engine {
     polls: Cell<u32>,
     request_open: RefCell<bool>,
-    wallets: RefCell<Vec<(String, String)>>,
+    /// Name, blockchain and whether it is post-quantum.
+    wallets: RefCell<Vec<(String, String, bool)>>,
     refreshes: Cell<u32>,
+    /// Wallets that are not on mainnet, with their network.
+    networks: RefCell<HashMap<String, String>>,
 }
 
 fn parse(text: &str) -> Value {
@@ -23,19 +29,21 @@ fn parse(text: &str) -> Value {
 impl Engine {
     pub fn new() -> Engine {
         let wallets = [
-            ("Everyday wallet", "Ethereum"),
-            ("Sui wallet", "Sui"),
-            ("Solana wallet", "Solana"),
-            ("Bitcoin wallet", "Bitcoin"),
+            ("Everyday wallet", "Ethereum", false),
+            ("Sui wallet", "Sui", false),
+            ("Sui quantum-safe", "Sui", true),
+            ("Solana wallet", "Solana", false),
+            ("Bitcoin wallet", "Bitcoin", false),
         ];
         Engine {
             polls: Cell::new(0),
             refreshes: Cell::new(0),
+            networks: RefCell::new(HashMap::new()),
             request_open: RefCell::new(true),
             wallets: RefCell::new(
                 wallets
                     .iter()
-                    .map(|(n, c)| (n.to_string(), c.to_string()))
+                    .map(|(n, c, q)| (n.to_string(), c.to_string(), *q))
                     .collect(),
             ),
         }
@@ -52,8 +60,8 @@ impl Engine {
             .wallets
             .borrow()
             .iter()
-            .find(|(n, _)| *n == wallet)
-            .map(|(_, c)| c.clone())
+            .find(|(n, _, _)| *n == wallet)
+            .map(|(_, c, _)| c.clone())
             .unwrap_or_else(|| "Ethereum".into());
         if name == TOKEN_SEARCH {
             let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or_default();
@@ -61,6 +69,19 @@ impl Engine {
                 &demo_tokens(text("network")),
                 text("query"),
             )));
+        }
+        if name == IMAGE {
+            let url = args.get("url").and_then(Value::as_str).unwrap_or_default();
+            return if url.starts_with("data:") {
+                Ok(Value::str(url))
+            } else {
+                Err("no network in demo mode".to_string())
+            };
+        }
+        if name == TOKEN_ICONS {
+            let tokens = args.get("tokens").and_then(Value::as_array);
+            let count = tokens.map_or(0, Vec::len);
+            return Ok(Value::Array(vec![Value::str(DEMO_ICON); count]));
         }
         let needs_password = args.get("password").is_some();
         if needs_password
@@ -71,6 +92,20 @@ impl Engine {
         {
             return Err("wrong password".to_string());
         }
+        if name == SWITCH_NETWORK {
+            let network = args.get("network").and_then(Value::as_str);
+            self.networks
+                .borrow_mut()
+                .insert(wallet.clone(), network.unwrap_or("mainnet").to_string());
+        }
+        let network = self.networks.borrow().get(&wallet).cloned();
+        let test_network = network.filter(|n| n != "mainnet");
+        if let (UNLOCK | REFRESH | SWITCH_NETWORK, Some(network)) = (name, &test_network) {
+            return Ok(test_balances(&chain, network));
+        }
+        if let (OBJECTS, Some(_)) = (name, &test_network) {
+            return Ok(parse(r#"{"count":0,"next_cursor":null,"objects":[]}"#));
+        }
         Ok(match name {
             "get_info" => parse(
                 r#"{"description":"All-in-one crypto wallet for Agents. Built from the ground up in Rust.","version":"Version 0.0"}"#,
@@ -80,7 +115,9 @@ impl Engine {
                     .wallets
                     .borrow()
                     .iter()
-                    .map(|(n, c)| format!(r#"{{"name":"{n}","blockchain":"{c}"}}"#))
+                    .map(|(n, c, q)| {
+                        format!(r#"{{"name":"{n}","blockchain":"{c}","post_quantum":{q}}}"#)
+                    })
                     .collect();
                 parse(&format!(r#"{{"wallets":[{}]}}"#, items.join(",")))
             }
@@ -99,9 +136,15 @@ impl Engine {
                     "bitcoin" => "Bitcoin",
                     _ => "Ethereum",
                 };
-                self.wallets
-                    .borrow_mut()
-                    .push((new.to_string(), display.to_string()));
+                let post_quantum = match args.get("signature_scheme").and_then(Value::as_str) {
+                    Some(scheme) => scheme == "mldsa65",
+                    None => name == "create_wallet" && display == "Sui",
+                };
+                self.wallets.borrow_mut().push((
+                    new.to_string(),
+                    display.to_string(),
+                    post_quantum,
+                ));
                 parse(&format!(
                     r#"{{"name":"{new}","blockchain":"{display}","address":"0x3c7cb8F6c7e321CDe057F50Aa3D455D9D3C5cc21","status":"created"}}"#
                 ))
@@ -110,7 +153,7 @@ impl Engine {
                 parse(r#"{"name":"demo","address":"0x3c7cb8F6c7e321CDe057F50Aa3D455D9D3C5cc21"}"#)
             }
             "get_wallet_balances" => balances(&chain),
-            UNLOCK => balances(&chain),
+            UNLOCK | SWITCH_NETWORK => balances(&chain),
             REFRESH => {
                 // Each refresh finds a little more ETH so the screens visibly update.
                 self.refreshes.set(self.refreshes.get() + 1);
@@ -121,6 +164,7 @@ impl Engine {
                 );
                 parse(&text)
             }
+            OBJECTS => parse(DEMO_OBJECTS),
             FORGET => parse(r#"{"status":"forgotten"}"#),
             "view_seed_phrase" => parse(&format!(
                 r#"{{"name":"{wallet}","seed_phrase":"{}","warning":"Anyone with these words controls the wallet."}}"#,
@@ -173,6 +217,17 @@ impl Engine {
     }
 }
 
+/// The same wallet on a test network: same address, only a few test coins.
+fn test_balances(chain: &str, network: &str) -> Value {
+    let mainnet = balances(chain);
+    let address = mainnet.get("address").and_then(Value::as_str);
+    let symbol = if chain == "Sui" { "SUI" } else { "SOL" };
+    parse(&format!(
+        r#"{{"address":"{}","network":{{"name":"{network}"}},"assets":[{{"symbol":"{symbol}","asset":"native","balance":"2","usdc_value":null}}]}}"#,
+        address.unwrap_or_default()
+    ))
+}
+
 fn balances(chain: &str) -> Value {
     match chain {
         "Sui" => parse(
@@ -190,6 +245,14 @@ fn balances(chain: &str) -> Value {
     }
 }
 
+const DEMO_ICON: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%232775ca'/%3E%3Ccircle cx='32' cy='32' r='16' fill='none' stroke='white' stroke-width='6'/%3E%3C/svg%3E";
+
+const DEMO_OBJECTS: &str = r#"{"count":4,"next_cursor":null,"objects":[
+{"object_id":"0x1b488359de56c587bb574be1fae3469060fcc44adf4dd239a053c7975e866e07","name":"Demo walrus","type":"0xa6df::walrus::Nft","description":"A picture that is kept on-chain.","image_url":"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='%23dcf393'/%3E%3Ccircle cx='50' cy='50' r='28' fill='%23254c39'/%3E%3C/svg%3E","transferable":true,"kiosk_id":"0x2e5298f9d23b0e4bd0b778b32b27b5c738d062d3568c4e01bb91cd8925272a59","explorer_url":"https://suiscan.xyz/mainnet/object/0x1b"},
+{"object_id":"0x2b488359de56c587bb574be1fae3469060fcc44adf4dd239a053c7975e866e07","name":"demo.sui","type":"0xd22b::suins_registration::SuinsRegistration","image_url":"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'%3E%3Crect width='200' height='100' fill='%234da2ff'/%3E%3C/svg%3E","transferable":true,"explorer_url":"https://suiscan.xyz/mainnet/object/0x2b"},
+{"object_id":"0x3b488359de56c587bb574be1fae3469060fcc44adf4dd239a053c7975e866e07","name":"Image that does not load","type":"0xbad::nft::Nft","image_url":"https://example.com/missing.png","transferable":false,"explorer_url":"https://suiscan.xyz/mainnet/object/0x3b"},
+{"object_id":"0x4b488359de56c587bb574be1fae3469060fcc44adf4dd239a053c7975e866e07","name":"KioskOwnerCap","type":"0x2::kiosk::KioskOwnerCap","transferable":true,"explorer_url":"https://suiscan.xyz/mainnet/object/0x4b"}]}"#;
+
 const DEMO_REQUESTS: &str = r#"{"count":1,"requests":[{"request_id":"1","session_topic":"topic-demo","dapp":{"name":"Uniswap","url":"https://app.uniswap.org","description":"Swap tokens"},"method":"eth_sendTransaction","kind":"transaction","chain_id":1,"expires_in_seconds":280,"details":{"to":"0x3fC91A3afd70395Cd496C647d5a6CC9D4B2b7FAD","value_native":"0.05","data_bytes":228,"function_selector":"0x3593564c"}}]}"#;
 
 const DEMO_SESSIONS: &str = r#"{"count":1,"sessions":[{"session_topic":"topic-demo","wallet":"Everyday wallet","dapp":{"name":"Uniswap","url":"https://app.uniswap.org","description":"Swap tokens"},"chain_ids":[1],"methods":["eth_sendTransaction","personal_sign"],"confirmed_by_dapp":true,"expires_in_seconds":86000}]}"#;
@@ -205,6 +268,7 @@ fn hit(symbol: &str, name: &str, address: &str, verified: bool, note: &str) -> H
         address: address.to_string(),
         verified,
         note: note.to_string(),
+        icon: (address != "native").then(|| DEMO_ICON.to_string()),
     }
 }
 

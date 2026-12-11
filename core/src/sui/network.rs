@@ -1,5 +1,5 @@
-//! Sui networks. A Sui wallet is bound to exactly one network, so a testnet key can never sign
-//! a mainnet transaction (Sui's security guidance: keep testnet and mainnet keys separate).
+//! Sui networks. A Sui address is the same on all of them; a wallet remembers which one it is
+//! using, and every session checks that the endpoint really serves that network.
 
 use crate::eth::explorer::sanitize_text;
 
@@ -11,6 +11,7 @@ pub enum SuiNetwork {
 }
 
 impl SuiNetwork {
+    pub const ALL: [SuiNetwork; 3] = [SuiNetwork::Mainnet, SuiNetwork::Testnet, SuiNetwork::Devnet];
     pub const SUPPORTED: [&'static str; 3] = ["mainnet", "testnet", "devnet"];
 
     /// Case-insensitive; accepts the Wallet Standard chain identifiers (`sui:mainnet`).

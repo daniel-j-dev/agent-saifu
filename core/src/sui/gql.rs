@@ -121,15 +121,15 @@ fn i128_of(v: Option<&Value>) -> Option<i128> {
     }
 }
 
-fn u64_of(v: Option<&Value>) -> Option<u64> {
+pub(super) fn u64_of(v: Option<&Value>) -> Option<u64> {
     v.and_then(Value::as_u64)
 }
 
-fn text_of(v: Option<&Value>) -> Option<String> {
+pub(super) fn text_of(v: Option<&Value>) -> Option<String> {
     v.and_then(Value::as_str).map(str::to_string)
 }
 
-fn page_info(connection: &Value) -> Option<String> {
+pub(super) fn page_info(connection: &Value) -> Option<String> {
     let info = connection.get("pageInfo")?;
     if info.get("hasNextPage").and_then(Value::as_bool) == Some(true) {
         return text_of(info.get("endCursor"));
@@ -137,7 +137,7 @@ fn page_info(connection: &Value) -> Option<String> {
     None
 }
 
-fn nodes(connection: Option<&Value>) -> &[Value] {
+pub(super) fn nodes(connection: Option<&Value>) -> &[Value] {
     connection
         .and_then(|c| c.get("nodes"))
         .and_then(Value::as_array)
@@ -203,7 +203,7 @@ impl<'a> Gql<'a> {
     }
 
     /// Runs a query and returns its `data`. Server-side errors become readable messages.
-    fn run(&self, query: &str, variables: Vec<(&str, Value)>) -> Result<Value, String> {
+    pub(super) fn run(&self, query: &str, variables: Vec<(&str, Value)>) -> Result<Value, String> {
         let body = Value::object(vec![
             ("query", Value::str(query)),
             ("variables", Value::object(variables)),
@@ -237,7 +237,7 @@ impl<'a> Gql<'a> {
             .ok_or("the Sui node reported no chain identifier".to_string())
     }
 
-    /// Makes sure the endpoint serves the network the wallet is bound to.
+    /// Makes sure the endpoint serves the network the wallet is using.
     pub fn verify_network(&self, network: SuiNetwork) -> Result<String, String> {
         let reported = self.chain_identifier()?;
         if let Some(expected) = network.expected_chain_identifier()

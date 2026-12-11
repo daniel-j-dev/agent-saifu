@@ -31,6 +31,7 @@ pub fn SheetHost() -> Element {
                 Sheet::Send(asset) => rsx! { money::SendSheet { initial: asset } },
                 Sheet::Receive => rsx! { money::ReceiveSheet {} },
                 Sheet::Asset(asset) => rsx! { money::AssetSheet { asset } },
+                Sheet::Object(object) => rsx! { crate::objects::ObjectSheet { object } },
                 Sheet::SwapReview(draft) => rsx! { money::SwapReviewSheet { draft } },
                 Sheet::Slippage => rsx! { money::SlippageSheet {} },
                 Sheet::Security => rsx! { secrets::SecuritySheet {} },

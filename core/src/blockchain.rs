@@ -46,8 +46,8 @@ impl Blockchain {
         }
     }
 
-    /// Whether wallets on this chain use chain IDs. Sui, Solana and Bitcoin wallets are bound to
-    /// one named network (mainnet, testnet, devnet or signet) instead.
+    /// Whether wallets on this chain use chain IDs. Sui, Solana and Bitcoin wallets use a
+    /// named network (mainnet, testnet, devnet or signet) instead.
     pub fn uses_chain_ids(&self) -> bool {
         match self {
             Blockchain::Ethereum => true,

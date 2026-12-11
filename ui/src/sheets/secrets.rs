@@ -3,6 +3,7 @@
 use dioxus::prelude::*;
 
 use crate::backend::Args;
+use crate::fmt::restore_hint;
 use crate::model::text;
 use crate::state::{AppState, Sheet};
 use crate::widgets::*;
@@ -59,6 +60,9 @@ fn SecretView(phrase: bool) -> Element {
                     let joined = words.join(" ");
                     rsx! {
                         Notice { warn: true, "Anyone with these words controls the wallet. Write them down and keep them offline." }
+                        if let Some(hint) = restore_hint(wallet.chain, wallet.post_quantum) {
+                            Notice { warn: wallet.post_quantum, "{hint}" }
+                        }
                         div { class: "seedgrid",
                             for (index , word) in words.iter().enumerate() {
                                 span {

@@ -6,9 +6,10 @@ use dioxus::prelude::*;
 
 use crate::backend::{Args, UNLOCK};
 use crate::fmt::{
-    MIN_RECEIVE_BUFFER_BPS, chain_symbol, looks_like_amount, parse_chain_id, parse_slippage_bps,
-    reduce_by_bps, short_address, trim_amount,
+    MIN_RECEIVE_BUFFER_BPS, can_switch_network, chain_symbol, looks_like_amount, parse_chain_id,
+    parse_slippage_bps, reduce_by_bps, short_address, trim_amount,
 };
+use crate::images::TokenIcon;
 use crate::model::{Asset, parse_balances, strings, text};
 use crate::picker::{TokenChoice, TokenPicker};
 use crate::qr::qr_path;
@@ -101,6 +102,11 @@ pub fn SendSheet(initial: Option<String>) -> Element {
         .map(|c| c.symbol.clone())
         .unwrap_or_else(|| "token".to_string());
     let effective_chain = selected_chain;
+    // What was reviewed is what gets sent, on the same network.
+    let shown_network = state.call_network(&wallet);
+    let network = reviewed_network(&simulate.read())
+        .filter(|_| can_switch_network(chain))
+        .unwrap_or_else(|| shown_network.clone());
     let network_label = snapshot
         .as_ref()
         .and_then(|s| {
@@ -111,7 +117,12 @@ pub fn SendSheet(initial: Option<String>) -> Element {
         .map(|a| a.network.clone())
         .unwrap_or_else(|| match effective_chain {
             Some(id) => format!("Chain {id}"),
-            None => format!("{} network", chain.display_name()),
+            None if network.is_empty() => format!("{} network", chain.display_name()),
+            None => format!(
+                "{} {}",
+                chain.display_name(),
+                crate::fmt::network_label(chain, &network)
+            ),
         });
     let net = match chain {
         Blockchain::Ethereum => "ethereum",
@@ -146,6 +157,7 @@ pub fn SendSheet(initial: Option<String>) -> Element {
 
     let build_args = {
         let wallet_name = wallet_name.clone();
+        let (network, shown_network) = (network.clone(), shown_network.clone());
         let selected_asset = selected_asset.clone();
         move |for_send: bool| -> Args {
             let asset_value = if selected_asset.is_empty() {
@@ -157,6 +169,7 @@ pub fn SendSheet(initial: Option<String>) -> Element {
                 .text("wallet_name", &wallet_name)
                 .text("password", &password.read())
                 .opt_int("chain_id", effective_chain)
+                .opt("network", if for_send { &network } else { &shown_network })
                 .text("to", to.read().trim())
                 .text("asset", asset_value)
                 .text("amount", amount.read().trim());
@@ -446,7 +459,7 @@ pub fn AssetSheet(asset: Asset) -> Element {
     rsx! {
         SheetFrame { title,
             div { class: "empty",
-                Coin { symbol: asset.symbol.clone() }
+                TokenIcon { symbol: asset.symbol.clone(), token: asset.asset.clone(), chain_id: asset.chain_id, network: asset.network.clone() }
                 div { class: "balance dark",
                     "{balance} "
                     small { "{asset.symbol}" }
@@ -508,6 +521,7 @@ pub fn SwapReviewSheet(draft: SwapDraft) -> Element {
     let slippage = *state.slippage_bps.read();
     let name = wallet.name.clone();
 
+    let network = state.call_network(&wallet);
     let base = {
         let draft = draft.clone();
         let name = name.clone();
@@ -515,6 +529,7 @@ pub fn SwapReviewSheet(draft: SwapDraft) -> Element {
             Args::new()
                 .text("wallet_name", &name)
                 .text("password", &password.read())
+                .opt("network", &network)
                 .opt_int("from_chain_id", draft.chain_id)
                 .text("from_token", &draft.from_token)
                 .opt_int("to_chain_id", draft.chain_id)

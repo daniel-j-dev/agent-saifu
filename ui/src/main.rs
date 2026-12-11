@@ -8,7 +8,9 @@ mod backend;
 #[cfg(feature = "demo")]
 mod demo;
 mod fmt;
+mod images;
 mod model;
+mod objects;
 mod pages;
 mod picker;
 mod qr;

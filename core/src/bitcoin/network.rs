@@ -1,4 +1,4 @@
-//! Bitcoin networks. Like a Sui or Solana wallet, a Bitcoin wallet is bound to exactly one
+//! Bitcoin networks. A Bitcoin wallet is bound to exactly one
 //! network, so a testnet key can never sign a mainnet transaction and an address is only ever
 //! accepted for the network the wallet is on.
 

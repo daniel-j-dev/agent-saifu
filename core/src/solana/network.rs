@@ -1,5 +1,5 @@
-//! Solana clusters. Like a Sui wallet, a Solana wallet is bound to exactly one cluster, so a
-//! devnet key can never sign a mainnet transaction.
+//! Solana clusters. A Solana address is the same on all of them; a wallet remembers which one it
+//! is using, and every session checks that the endpoint really serves that cluster.
 
 use crate::eth::explorer::sanitize_text;
 use crate::solana_config;
@@ -15,6 +15,11 @@ pub enum SolanaNetwork {
 const CHAIN_REFERENCE_CHARS: usize = 32;
 
 impl SolanaNetwork {
+    pub const ALL: [SolanaNetwork; 3] = [
+        SolanaNetwork::Mainnet,
+        SolanaNetwork::Devnet,
+        SolanaNetwork::Testnet,
+    ];
     pub const SUPPORTED: [&'static str; 3] = ["mainnet", "devnet", "testnet"];
 
     /// Case-insensitive; accepts Solana's own name `mainnet-beta` and WalletConnect chain
@@ -97,13 +102,7 @@ impl SolanaNetwork {
     }
 
     pub fn from_chain(chain: &str) -> Option<SolanaNetwork> {
-        [
-            SolanaNetwork::Mainnet,
-            SolanaNetwork::Devnet,
-            SolanaNetwork::Testnet,
-        ]
-        .into_iter()
-        .find(|n| n.matches_chain(chain))
+        Self::ALL.into_iter().find(|n| n.matches_chain(chain))
     }
 
     pub fn explorer_url(&self) -> &'static str {

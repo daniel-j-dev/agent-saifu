@@ -1,9 +1,10 @@
 //! Solana wallets in the wallet service: lifecycle, balances, sending, signing and history.
 //!
 //! Every operation unlocks the wallet for that single call, exactly like the Ethereum and Sui
-//! tools. A Solana wallet is bound to one cluster (mainnet, devnet or testnet) chosen when it is
-//! created, so a devnet key can never sign a mainnet transaction.
+//! tools. A Solana wallet uses one cluster at a time (mainnet, devnet or testnet); see
+//! `network_choice.rs`.
 
+use super::network_choice::network_list;
 use super::*;
 use crate::eth::explorer::{sanitize_text, sanitize_text_max};
 use crate::eth::prices::format_usd;
@@ -210,6 +211,7 @@ impl WalletService {
         let record = WalletRecord {
             name: name.clone(),
             blockchain: Blockchain::Solana,
+            scheme: SignatureScheme::default_for(Blockchain::Solana),
             vault: contents.seal(password, self.iterations)?,
         };
         self.store.create(&record)?;
@@ -306,11 +308,14 @@ impl WalletService {
         Ok(Value::object(vec![
             ("name", Value::String(record.name)),
             ("blockchain", Value::str(Blockchain::Solana.display_name())),
-            ("networks", Value::Array(vec![network_json(vault.network)])),
+            (
+                "networks",
+                network_list(&SolanaNetwork::ALL.map(|n| (network_json(n), n == vault.network))),
+            ),
             (
                 "note",
                 Value::str(
-                    "A Solana wallet is bound to the one cluster it was created for, so a devnet key can never sign a mainnet transaction. Create or import another wallet for another cluster. Solana has no layer 2 networks to add.",
+                    "The wallet has the same address and key on every network, but different coins and history. 'current' marks the network used when a call names none; change it with switch_network, or pass 'network' to use another for one call. Solana has no layer 2 networks to add.",
                 ),
             ),
         ]))
@@ -855,7 +860,9 @@ impl WalletService {
     // ---- signing arbitrary transactions and messages ------------------------------------------------
 
     /// The wallet must be one of the signers, and the transaction must be valid on this wallet's
-    /// cluster (its blockhash is recent), so a transaction built for another cluster is never signed.
+    /// cluster: its blockhash is recent there, or is the value its durable nonce account holds
+    /// there. The wallet has the same key on every cluster, so a transaction built for another one
+    /// must never be signed.
     pub(super) fn solana_check_signable(
         s: &Session<'_>,
         transaction: &Transaction,
@@ -868,12 +875,20 @@ impl WalletService {
                     .to_string(),
             );
         }
-        if tx::uses_durable_nonce(message, accounts) {
-            return Ok(());
+        if let Some(nonce_account) = tx::durable_nonce_account(message, accounts) {
+            let stored = s
+                .rpc
+                .account(&nonce_account)?
+                .filter(|a| a.owner == saddr::id(saddr::SYSTEM_PROGRAM))
+                .and_then(|a| tx::parse_nonce_value(&a.data));
+            // Nonce values come from a cluster's own blockhashes, so no other cluster has this one.
+            if stored == Some(message.recent_blockhash) {
+                return Ok(());
+            }
         }
         if !s.rpc.is_blockhash_valid(&message.recent_blockhash)? {
             return Err(
-                "the transaction's blockhash is not valid on this wallet's Solana network (it may have expired, or been built for another Solana network); refusing to sign it"
+                "the transaction's blockhash is not valid on this wallet's Solana network (it, or its durable nonce, may have expired or been built for another Solana network); refusing to sign it"
                     .to_string(),
             );
         }

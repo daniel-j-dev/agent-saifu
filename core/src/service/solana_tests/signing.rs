@@ -87,23 +87,57 @@ fn transactions_for_another_network_or_expired_are_refused() {
     f.world.borrow_mut().blockhash_valid = Some(false);
     let err = sign(&f, &transfer_tx(1), false).unwrap_err();
     assert!(err.contains("blockhash is not valid"), "{err}");
-    // a durable nonce transaction has no recent blockhash and is judged by its nonce instruction
-    let advance = tx::Instruction {
+    // if validity cannot be checked the transaction is not signed
+    f.world.borrow_mut().blockhash_valid = None;
+    assert!(sign(&f, &transfer_tx(1), false).is_err());
+}
+
+fn nonce_account(value: [u8; 32], owner: Pubkey) -> Acct {
+    let mut data = vec![1, 0, 0, 0, 1, 0, 0, 0];
+    data.extend_from_slice(&key(7));
+    data.extend_from_slice(&value);
+    data.extend_from_slice(&5000u64.to_le_bytes());
+    Acct {
+        lamports: 1_447_680,
+        owner,
+        data,
+    }
+}
+
+/// A transfer built on the nonce account `key(5)` holding `value`.
+pub(super) fn nonce_transfer(value: [u8; 32]) -> Transaction {
+    let advance = Instruction {
         program_id: system_program(),
         accounts: vec![
-            tx::AccountMeta::writable(key(5), false),
-            tx::AccountMeta::readonly(key(6), false),
-            tx::AccountMeta::readonly(owner(), true),
+            AccountMeta::writable(key(5), false),
+            AccountMeta::readonly(key(6), false),
+            AccountMeta::readonly(key(7), true),
         ],
         data: vec![4, 0, 0, 0],
     };
     let ix = tx::system_transfer(&owner(), &key(2), 1);
-    let nonce_tx =
-        Transaction::unsigned(tx::compile_legacy(&owner(), &[advance, ix], [3u8; 32]).unwrap());
-    assert!(sign(&f, &nonce_tx, false).is_ok());
-    // if validity cannot be checked the transaction is not signed
-    f.world.borrow_mut().blockhash_valid = None;
-    assert!(sign(&f, &transfer_tx(1), false).is_err());
+    Transaction::unsigned(tx::compile_legacy(&owner(), &[advance, ix], value).unwrap())
+}
+
+#[test]
+fn a_durable_nonce_must_be_the_one_stored_on_this_network() {
+    let f = funded();
+    f.world.borrow_mut().blockhash_valid = Some(false);
+    let t = nonce_transfer([3; 32]);
+    let refused = || {
+        let err = sign(&f, &t, false).unwrap_err();
+        assert!(err.contains("another Solana network"), "{err}");
+    };
+    refused(); // no such account here
+    let put = |account| f.world.borrow_mut().accounts.insert(key(5), account);
+    // The same address on two networks holds different values.
+    put(nonce_account([4; 32], system_program()));
+    refused();
+    put(nonce_account([3; 32], key(99)));
+    refused();
+    put(nonce_account([3; 32], system_program()));
+    let v = sign(&f, &t, false).unwrap();
+    assert_signed_by_wallet(&Transaction::from_base64(text(&v, &["transaction"])).unwrap());
 }
 
 #[test]

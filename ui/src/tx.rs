@@ -139,6 +139,7 @@ pub fn TransactionScreen(id: String) -> Element {
                 .text("request_id", &request.id)
                 .text("wallet_name", &wallet_name)
                 .opt_int("chain_id", request.chain_id)
+                .opt("network", request.named_network())
                 .text("password", &password.read())
                 .build()
         }

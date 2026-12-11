@@ -22,7 +22,19 @@ struct Job {
 pub const UNLOCK: &str = "ui_unlock";
 pub const REFRESH: &str = "ui_refresh";
 pub const FORGET: &str = "ui_forget";
+/// Saves another network in a Sui or Solana wallet and answers with the balances there.
+pub const SWITCH_NETWORK: &str = "ui_switch_network";
 pub const TOKEN_SEARCH: &str = "ui_token_search";
+/// Where the icons of a list of tokens are.
+pub const TOKEN_ICONS: &str = "ui_token_icons";
+/// Downloads one picture and answers with a `data:` URL.
+pub const IMAGE: &str = "ui_image";
+/// The objects of a Sui wallet that was unlocked before.
+pub const OBJECTS: &str = "ui_objects";
+
+/// Pictures come from many hosts, some slow, so several are fetched at a time.
+#[cfg(not(feature = "demo"))]
+const IMAGE_THREADS: usize = 6;
 
 #[derive(Clone)]
 pub struct Backend {
@@ -30,6 +42,8 @@ pub struct Backend {
     /// Token search only reads public lists, so it has its own thread and a slow wallet call
     /// (pairing waits for a dapp) never delays it.
     search_jobs: mpsc::Sender<Job>,
+    icon_jobs: mpsc::Sender<Job>,
+    image_jobs: mpsc::Sender<Job>,
 }
 
 fn spawn_worker(
@@ -52,10 +66,24 @@ impl Backend {
         let jobs = spawn_worker("saifu-wallet", worker);
         // The demo engine answers everything, so it needs only one thread.
         #[cfg(feature = "demo")]
-        let search_jobs = jobs.clone();
+        return Backend::single(jobs);
         #[cfg(not(feature = "demo"))]
-        let search_jobs = spawn_worker("saifu-tokens", search_worker);
-        Backend { jobs, search_jobs }
+        Backend {
+            jobs,
+            search_jobs: spawn_worker("saifu-tokens", search_worker),
+            icon_jobs: spawn_worker("saifu-icons", search_worker),
+            image_jobs: spawn_image_workers(),
+        }
+    }
+
+    #[cfg(any(test, feature = "demo"))]
+    fn single(jobs: mpsc::Sender<Job>) -> Backend {
+        Backend {
+            search_jobs: jobs.clone(),
+            icon_jobs: jobs.clone(),
+            image_jobs: jobs.clone(),
+            jobs,
+        }
     }
 
     /// A backend whose every call is answered by `answer` on its own thread.
@@ -66,10 +94,7 @@ impl Backend {
                 let _ = job.reply.send(answer(&job.name));
             }
         });
-        Backend {
-            search_jobs: jobs.clone(),
-            jobs,
-        }
+        Backend::single(jobs)
     }
 
     /// Runs one wallet tool. The arguments (which may hold a password) are wiped afterwards.
@@ -80,10 +105,11 @@ impl Backend {
             args,
             reply,
         };
-        let queue = if name == TOKEN_SEARCH {
-            &self.search_jobs
-        } else {
-            &self.jobs
+        let queue = match name {
+            TOKEN_SEARCH => &self.search_jobs,
+            TOKEN_ICONS => &self.icon_jobs,
+            IMAGE => &self.image_jobs,
+            _ => &self.jobs,
         };
         queue
             .send(job)
@@ -109,8 +135,40 @@ use crate::demo::Engine;
 fn search_worker(inbox: mpsc::Receiver<Job>) {
     let engine = real::SearchEngine::new();
     for job in inbox {
-        let _ = job.reply.send(engine.run(&job.args));
+        let _ = job.reply.send(engine.run(&job.name, &job.args));
     }
+}
+
+#[cfg(not(feature = "demo"))]
+fn spawn_image_workers() -> mpsc::Sender<Job> {
+    use agent_saifu_core::media::{UreqImages, load_image};
+    use std::sync::{Arc, Mutex};
+
+    let (jobs, inbox) = mpsc::channel::<Job>();
+    let inbox = Arc::new(Mutex::new(inbox));
+    for _ in 0..IMAGE_THREADS {
+        let inbox = inbox.clone();
+        let spawned = std::thread::Builder::new()
+            .name("saifu-images".into())
+            .spawn(move || {
+                let http = UreqImages::new();
+                loop {
+                    let next = inbox.lock().map(|i| i.recv());
+                    let Ok(Ok(job)) = next else { return };
+                    // Its screen was closed while it waited.
+                    if job.reply.is_canceled() {
+                        continue;
+                    }
+                    let url = job.args.get("url").and_then(Value::as_str);
+                    let image = load_image(&http, url.unwrap_or_default());
+                    let _ = job.reply.send(image.map(Value::String));
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("agent-saifu-ui: cannot start an image thread: {e}");
+        }
+    }
+    jobs
 }
 
 #[cfg(not(feature = "demo"))]
@@ -187,7 +245,9 @@ mod real {
     use agent_saifu_core::walletconnect::relay::build_relay;
     use agent_saifu_core::walletconnect_config;
 
-    use super::{CallResult, FORGET, REFRESH, UNLOCK, data_dir, decode};
+    use super::{
+        CallResult, FORGET, OBJECTS, REFRESH, SWITCH_NETWORK, TOKEN_ICONS, UNLOCK, data_dir, decode,
+    };
     use crate::tokens::{Net, TokenSearch, hits_value};
 
     pub struct Engine {
@@ -198,10 +258,15 @@ mod real {
     }
 
     /// What a screen gets when the wallet unlocked but the network did not answer.
-    fn unreadable_balances(wallet: &str, address: &str, error: &str) -> Value {
+    fn unreadable_balances(view: &PublicView, error: &str) -> Value {
+        let network = match view.network() {
+            Some(name) => Value::object(vec![("name", Value::str(name))]),
+            None => Value::Null,
+        };
         Value::object(vec![
-            ("name", Value::str(wallet)),
-            ("address", Value::str(address)),
+            ("name", Value::str(view.wallet())),
+            ("address", Value::String(view.address())),
+            ("network", network),
             ("assets", Value::Array(vec![])),
             ("refresh_error", Value::str(error)),
         ])
@@ -211,6 +276,10 @@ mod real {
         args.get("wallet_name")
             .and_then(Value::as_str)
             .ok_or_else(|| "missing wallet name".to_string())
+    }
+
+    fn text_arg<'a>(args: &'a Value, key: &str) -> &'a str {
+        args.get(key).and_then(Value::as_str).unwrap_or_default()
     }
 
     impl Engine {
@@ -225,22 +294,36 @@ mod real {
             }
         }
 
+        /// Keeps the wallet's public side and answers with its balances.
+        fn unlock(&self, service: &WalletService, wallet: &str, password: &str) -> CallResult {
+            let view = service.public_view(wallet, password)?;
+            // Keep the view even when the balances cannot be read right now, so a later
+            // refresh works without the password.
+            let balances = service
+                .balances_of_view(&view)
+                .unwrap_or_else(|e| unreadable_balances(&view, &e));
+            self.views.borrow_mut().insert(wallet.to_string(), view);
+            Ok(balances)
+        }
+
         pub fn run(&self, name: &str, args: &Value) -> CallResult {
             let toolbox = self.toolbox.as_ref().map_err(String::clone)?;
             match name {
                 UNLOCK => {
                     let wallet = wallet_arg(args)?;
-                    let password = args
-                        .get("password")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let view = toolbox.service().public_view(wallet, password)?;
-                    let address = view.address();
-                    // Keep the view even when the balances cannot be read right now, so a
-                    // later refresh works without the password.
-                    let balances = toolbox.service().balances_of_view(&view);
-                    self.views.borrow_mut().insert(wallet.to_string(), view);
-                    Ok(balances.unwrap_or_else(|e| unreadable_balances(wallet, &address, &e)))
+                    self.unlock(toolbox.service(), wallet, text_arg(args, "password"))
+                }
+                SWITCH_NETWORK => {
+                    let wallet = wallet_arg(args)?;
+                    let password = text_arg(args, "password");
+                    toolbox.service().switch_network(
+                        wallet,
+                        password,
+                        text_arg(args, "network"),
+                    )?;
+                    // The old view reads the old network, so it goes even if unlocking fails.
+                    self.views.borrow_mut().remove(wallet);
+                    self.unlock(toolbox.service(), wallet, password)
                 }
                 REFRESH => {
                     let wallet = wallet_arg(args)?;
@@ -249,6 +332,19 @@ mod real {
                         .get(wallet)
                         .ok_or("This wallet is locked. Enter its password once to unlock it.")?;
                     toolbox.service().balances_of_view(view)
+                }
+                OBJECTS => {
+                    let wallet = wallet_arg(args)?;
+                    let views = self.views.borrow();
+                    let view = views
+                        .get(wallet)
+                        .ok_or("This wallet is locked. Enter its password once to unlock it.")?;
+                    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20);
+                    toolbox.service().objects_of_view(
+                        view,
+                        limit as usize,
+                        args.get("cursor").and_then(Value::as_str),
+                    )
                 }
                 FORGET => {
                     self.views.borrow_mut().remove(wallet_arg(args)?);
@@ -264,7 +360,7 @@ mod real {
         }
     }
 
-    /// Answers `ui_token_search` on its own thread.
+    /// Answers `ui_token_search` and `ui_token_icons`, each on its own thread.
     pub struct SearchEngine {
         search: TokenSearch,
     }
@@ -276,13 +372,30 @@ mod real {
             }
         }
 
-        pub fn run(&self, args: &Value) -> CallResult {
+        pub fn run(&self, name: &str, args: &Value) -> CallResult {
             let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
             let net = Net::parse(
                 text("network"),
                 args.get("chain_id").and_then(Value::as_u64),
             )
             .ok_or("Token search is not available for this network.")?;
+            if name == TOKEN_ICONS {
+                let tokens: Vec<String> = args
+                    .get("tokens")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|t| t.as_str().map(str::to_string))
+                    .collect();
+                let icons = self.search.icons(net, text("bound_to"), &tokens);
+                return Ok(Value::Array(
+                    icons
+                        .into_iter()
+                        .map(|i| i.map_or(Value::Null, Value::String))
+                        .collect(),
+                ));
+            }
             self.search
                 .search(net, text("query"))
                 .map(|hits| hits_value(&hits))
@@ -422,6 +535,57 @@ mod tests {
                 .unwrap_err();
             assert!(err.contains("locked"), "{err}");
             assert!(engine.run(REFRESH, &Value::Object(vec![])).is_err());
+            let err = engine
+                .run(OBJECTS, &args(&[("wallet_name", "w")]))
+                .unwrap_err();
+            assert!(err.contains("locked"), "{err}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        /// Needs the network: `cargo test live -- --ignored --nocapture`.
+        #[test]
+        #[ignore = "needs the network and takes a few seconds"]
+        fn live_switching_shows_the_other_network_and_refreshes_there() {
+            let dir = std::env::temp_dir().join(format!("saifu-ui-switch-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let engine = Engine::at(Ok(dir.clone()));
+            for chain in ["sui", "solana"] {
+                let wallet = ("wallet_name", chain);
+                let password = ("password", "password-123");
+                engine
+                    .run(
+                        "create_wallet",
+                        &args(&[("blockchain", chain), wallet, password]),
+                    )
+                    .unwrap();
+                let shown = |v: &Value| {
+                    assert!(v.get("refresh_error").is_none(), "{}", v.to_json());
+                    let network = v.get("network").and_then(|n| n.get("name")).unwrap();
+                    let address = v.get("address").unwrap().as_str().unwrap();
+                    (network.as_str().unwrap().to_string(), address.to_string())
+                };
+                let (before, address) =
+                    shown(&engine.run(UNLOCK, &args(&[wallet, password])).unwrap());
+                assert_eq!(before, "mainnet");
+                for network in ["testnet", "devnet", "mainnet"] {
+                    let switch = args(&[wallet, password, ("network", network)]);
+                    let expected = (network.to_string(), address.clone());
+                    assert_eq!(
+                        shown(&engine.run(SWITCH_NETWORK, &switch).unwrap()),
+                        expected
+                    );
+                    assert_eq!(
+                        shown(&engine.run(REFRESH, &args(&[wallet])).unwrap()),
+                        expected
+                    );
+                }
+                let wrong = args(&[wallet, ("password", "nope-nope"), ("network", "testnet")]);
+                assert!(engine.run(SWITCH_NETWORK, &wrong).is_err());
+                assert_eq!(
+                    shown(&engine.run(REFRESH, &args(&[wallet])).unwrap()).0,
+                    "mainnet"
+                );
+            }
             let _ = std::fs::remove_dir_all(dir);
         }
 

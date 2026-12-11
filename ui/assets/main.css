@@ -210,12 +210,30 @@ h3 {
 }
 .change {
   display: inline-flex;
+  align-items: center;
   margin: 9px 0 23px;
   padding: 5px 8px;
   border-radius: 6px;
   color: var(--lime);
   background: #ffffff0b;
   font-size: 11px;
+}
+.change .copy-btn {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin: -7px -8px -7px 0;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+}
+.change .copy-btn:hover {
+  background: #ffffff1f;
 }
 .card-bottom {
   border-top: 1px solid #ffffff19;
@@ -313,6 +331,65 @@ h3 {
   font-weight: 600;
   color: #6f7cb3;
   flex-shrink: 0;
+}
+.coin.pictured {
+  background: none;
+  overflow: hidden;
+}
+.coin.pictured img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.object-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+  gap: 12px;
+}
+.object-card {
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: white;
+  padding: 8px 8px 12px;
+  text-align: left;
+  min-width: 0;
+}
+.object-card strong,
+.object-card .sub {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 4px;
+}
+.object-card strong {
+  font-size: 13px;
+  font-weight: 600;
+  margin-top: 9px;
+}
+.object-card .sub {
+  font-size: 11px;
+  margin-top: 3px;
+}
+.object-image {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 1;
+  border-radius: 11px;
+  background: #eceedf;
+  color: #768d58;
+  font-size: 30px;
+  overflow: hidden;
+}
+.object-image img {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  object-fit: contain;
+}
+.object-large {
+  max-width: 260px;
+  margin: 0 auto 18px;
 }
 .coin.sui {
   background: #e3f0fa;
@@ -629,6 +706,10 @@ nav button.active .navicon {
   border-color: #8fa76b;
   background: #f0f4e7;
 }
+.wallet-option .grow > .sub {
+  display: block;
+  margin-top: 3px;
+}
 .wallet-option .sub {
   font-size: 10px;
 }
@@ -639,6 +720,43 @@ nav button.active .navicon {
   border-radius: 5px;
   background: #e9eedf;
   color: #7c8e66;
+}
+.badge.quantum {
+  display: inline-block;
+  margin-top: 6px;
+  background: #f1efe9;
+  color: #6b6657;
+}
+.badge.quantum.safe {
+  background: var(--lime);
+  color: var(--green);
+  font-weight: 700;
+}
+.badge.quantum.beta {
+  margin-left: 5px;
+  background: #fff0da;
+  color: #8a5a12;
+  font-weight: 700;
+}
+.balance-card .badge.quantum {
+  position: relative;
+  z-index: 1;
+  margin: 0 0 14px 8px;
+}
+.balance-card .badge.quantum:not(.safe) {
+  background: #ffffff1f;
+  color: #dbe9c9;
+}
+.badge.testnet {
+  display: inline-block;
+  background: #fff0da;
+  color: #8a5a12;
+  font-weight: 700;
+}
+.balance-card .badge.testnet {
+  position: relative;
+  z-index: 1;
+  margin: 0 0 14px 8px;
 }
 .empty {
   text-align: center;

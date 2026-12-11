@@ -3,17 +3,16 @@
 //! Transactions are assembled offline with the Sui SDK's `TransactionBuilder` from data read
 //! over GraphQL (coins, gas price, epoch), then dry-run before anything is signed.
 
-use sui_crypto::SuiSigner;
-use sui_crypto::ed25519::Ed25519PrivateKey;
 use sui_sdk_types::bcs::{FromBcs, ToBcs};
 use sui_sdk_types::{
-    Address, Argument as CommandArgument, Command, Digest, Input, PersonalMessage, StructTag,
-    Transaction, TransactionExpiration, TransactionKind, TypeTag, UserSignature,
+    Address, Argument as CommandArgument, Command, Digest, Input, StructTag, Transaction,
+    TransactionExpiration, TransactionKind, TypeTag,
 };
 use sui_transaction_builder::{Argument, ObjectInput, TransactionBuilder};
 
 use super::coins::{self, SUI_COIN_TYPE};
 use super::gql::{CoinObject, Effects, GasSummary};
+use super::key::SuiKey;
 use crate::crypto::{base64, random};
 use crate::eth::explorer::sanitize_text;
 use crate::json::Value;
@@ -397,19 +396,12 @@ pub fn digest_of(transaction: &Transaction) -> String {
 }
 
 /// A signature in the serialized `flag || signature || public key` form, base64 encoded.
-pub fn sign_transaction(
-    key: &Ed25519PrivateKey,
-    transaction: &Transaction,
-) -> Result<String, String> {
-    key.sign_transaction(transaction)
-        .map(|s: UserSignature| s.to_base64())
-        .map_err(|_| "signing failed".to_string())
+pub fn sign_transaction(key: &SuiKey, transaction: &Transaction) -> Result<String, String> {
+    key.sign_transaction(transaction).map(|s| s.to_base64())
 }
 
-pub fn sign_personal_message(key: &Ed25519PrivateKey, message: &[u8]) -> Result<String, String> {
-    key.sign_personal_message(&PersonalMessage(message.into()))
-        .map(|s: UserSignature| s.to_base64())
-        .map_err(|_| "signing failed".to_string())
+pub fn sign_personal_message(key: &SuiKey, message: &[u8]) -> Result<String, String> {
+    key.sign_personal_message(message).map(|s| s.to_base64())
 }
 
 /// Reads a message given as text (default), `hex` or `base64`.
@@ -614,6 +606,8 @@ pub fn is_sui_type(coin_type: &str) -> bool {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::signature_scheme::SignatureScheme;
+    use sui_sdk_types::UserSignature;
     pub fn addr(n: u8) -> Address {
         Address::new([n; 32])
     }
@@ -1106,12 +1100,13 @@ pub mod tests {
         assert_ne!(digest_of(&build()), digest_of(&other));
     }
 
-    #[test]
-    fn signatures_verify_against_the_transaction() {
-        use sui_crypto::SuiVerifier;
-        use sui_crypto::ed25519::Ed25519VerifyingKey;
-        let key = Ed25519PrivateKey::new([3u8; 32]);
-        let me = key.public_key().derive_address();
+    /// The same key bytes as an Ed25519 and as an ML-DSA-65 key.
+    fn both_keys(byte: u8) -> [SuiKey; 2] {
+        [SignatureScheme::Ed25519, SignatureScheme::MlDsa65]
+            .map(|scheme| SuiKey::new(scheme, &[byte; 32]).unwrap())
+    }
+
+    fn transfer_from(me: Address, amount: u64) -> Transaction {
         let sui = holdings(&[10_000_000_000], 0);
         let (tx, _) = assemble(
             me,
@@ -1119,73 +1114,48 @@ pub mod tests {
             5_000_000,
             &sui,
             SUI_COIN_TYPE,
-            7,
+            amount,
             &sui,
             &transfer_body(addr(2)),
         )
         .unwrap();
-        let b64 = sign_transaction(&key, &tx).unwrap();
-        let signature = UserSignature::from_base64(&b64).unwrap();
-        let verifier = Ed25519VerifyingKey::new(&key.public_key()).unwrap();
-        verifier.verify_transaction(&tx, &signature).unwrap();
-        let (other, _) = assemble(
-            me,
-            &env(),
-            5_000_000,
-            &sui,
-            SUI_COIN_TYPE,
-            8,
-            &sui,
-            &transfer_body(addr(2)),
-        )
-        .unwrap();
-        assert!(verifier.verify_transaction(&other, &signature).is_err());
-        // 1 flag byte + 64 signature bytes + 32 public key bytes.
-        assert_eq!(base64::decode(&b64).unwrap().len(), 97);
+        tx
+    }
+
+    #[test]
+    fn signatures_verify_against_the_transaction() {
+        // Flag byte + signature + public key: 1 + 64 + 32, and 1 + 3309 + 1952.
+        for (key, size) in both_keys(3).into_iter().zip([97, 5262]) {
+            let tx = transfer_from(key.address(), 7);
+            let b64 = sign_transaction(&key, &tx).unwrap();
+            let signature = UserSignature::from_base64(&b64).unwrap();
+            key.verify_transaction(&tx, &signature).unwrap();
+            let other = transfer_from(key.address(), 8);
+            assert!(key.verify_transaction(&other, &signature).is_err());
+            assert_eq!(base64::decode(&b64).unwrap().len(), size);
+        }
     }
 
     #[test]
     fn personal_messages_sign_and_verify() {
-        use sui_crypto::SuiVerifier;
-        use sui_crypto::ed25519::Ed25519VerifyingKey;
-        let key = Ed25519PrivateKey::new([4u8; 32]);
-        let b64 = sign_personal_message(&key, b"hello sui").unwrap();
-        let sig = UserSignature::from_base64(&b64).unwrap();
-        let verifier = Ed25519VerifyingKey::new(&key.public_key()).unwrap();
-        verifier
-            .verify_personal_message(&PersonalMessage(b"hello sui".as_slice().into()), &sig)
-            .unwrap();
-        assert!(
-            verifier
-                .verify_personal_message(&PersonalMessage(b"hello Sui".as_slice().into()), &sig)
-                .is_err()
-        );
+        for key in both_keys(4) {
+            let b64 = sign_personal_message(&key, b"hello sui").unwrap();
+            let sig = UserSignature::from_base64(&b64).unwrap();
+            key.verify_personal_message(b"hello sui", &sig).unwrap();
+            assert!(key.verify_personal_message(b"hello Sui", &sig).is_err());
+        }
     }
 
     #[test]
     fn a_personal_message_signature_is_not_a_transaction_signature() {
-        use sui_crypto::SuiVerifier;
-        use sui_crypto::ed25519::Ed25519VerifyingKey;
         // The intent prefix separates the two, so a signed message can never authorise a transfer.
-        let key = Ed25519PrivateKey::new([5u8; 32]);
-        let me = key.public_key().derive_address();
-        let sui = holdings(&[10_000_000_000], 0);
-        let (tx, _) = assemble(
-            me,
-            &env(),
-            5_000_000,
-            &sui,
-            SUI_COIN_TYPE,
-            7,
-            &sui,
-            &transfer_body(addr(2)),
-        )
-        .unwrap();
-        let bytes = tx.to_bcs().unwrap();
-        let as_message =
-            UserSignature::from_base64(&sign_personal_message(&key, &bytes).unwrap()).unwrap();
-        let verifier = Ed25519VerifyingKey::new(&key.public_key()).unwrap();
-        assert!(verifier.verify_transaction(&tx, &as_message).is_err());
+        for key in both_keys(5) {
+            let tx = transfer_from(key.address(), 7);
+            let bytes = tx.to_bcs().unwrap();
+            let as_message =
+                UserSignature::from_base64(&sign_personal_message(&key, &bytes).unwrap()).unwrap();
+            assert!(key.verify_transaction(&tx, &as_message).is_err());
+        }
     }
 
     #[test]
@@ -1193,12 +1163,14 @@ pub mod tests {
         // Computed independently in Python: BLAKE2b-256 over the intent-prefixed bytes, then
         // Ed25519, serialized as flag || signature || public key.
         const TX: &str = "AAACAAjoAwAAAAAAAAAgxzmZG7Y582Gfg7p1QM7XzEsF9jKzVuohMdCH8Za8EY4CAgABAQAAAQEDAAAAAAEBAMc5mRu2OfNhn4O6dUDO18xLBfYys1bqITHQh/GWvBGOAe5KFgKV9sXYxrQQ9X/WruZ3EL7k4iu6jeOkiSImSoO0BQAAAAAAAAAgIejPmaY4BBSQsI3EKYMD24yWq6SQEu2LufZWuZMa8J3HOZkbtjnzYZ+DunVAztfMSwX2MrNW6iEx0IfxlrwRjmQAAAAAAAAAgJaYAAAAAAAA";
-        let key = Ed25519PrivateKey::new(
-            crate::crypto::hex::decode_fixed::<32>(
+        let key = SuiKey::new(
+            SignatureScheme::Ed25519,
+            &crate::crypto::hex::decode(
                 "beb2f065b1c72f05d509d676bc6ac5edaaaaa27e974e6f790249c779f19409a3",
             )
             .unwrap(),
-        );
+        )
+        .unwrap();
         let transaction = decode(TX).unwrap();
         assert_eq!(
             digest_of(&transaction),

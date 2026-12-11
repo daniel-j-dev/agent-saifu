@@ -3,12 +3,13 @@
 use dioxus::prelude::*;
 
 use crate::backend::{Args, Backend, UNLOCK};
-use crate::fmt::{network_choices, password_ok};
+use crate::fmt::{AddBy, BETA_HINT, network_choices, password_ok, scheme_choices, valid_choice};
 use crate::model::{parse_balances, text};
 use crate::state::{AppState, Sheet};
 use crate::widgets::*;
 use agent_saifu_core::blockchain::Blockchain;
 use agent_saifu_core::crypto::base64;
+use agent_saifu_core::json::Value;
 use agent_saifu_core::service::MAX_EXPORT_SIZE;
 
 fn refresh_wallets(state: AppState) {
@@ -36,10 +37,11 @@ pub fn WalletsSheet() -> Element {
                                 state.select(&name);
                                 state.close();
                             },
-                            Coin { symbol: crate::fmt::chain_symbol(wallet.chain).to_string() }
+                            ChainIcon { symbol: crate::fmt::chain_symbol(wallet.chain).to_string() }
                             span { class: "grow",
                                 strong { "{wallet.name}" }
                                 div { class: "sub", "{wallet.chain.display_name()} · locked" }
+                                QuantumBadge { post_quantum: wallet.post_quantum }
                             }
                             if selected { "✓" } else { "›" }
                         }
@@ -78,6 +80,11 @@ pub fn CreateSheet(import: bool) -> Element {
     let name = use_signal(String::new);
     let chain = use_signal(|| "ethereum".to_string());
     let network = use_signal(|| "mainnet".to_string());
+    // What was picked for each way of adding a wallet, so changing the method keeps its default.
+    let phrase_by = if import { AddBy::Phrase } else { AddBy::Create };
+    let phrase_scheme =
+        use_signal(|| valid_choice(scheme_choices(Blockchain::Sui, phrase_by), None));
+    let key_scheme = use_signal(String::new);
     let method = use_signal(|| "seed_phrase".to_string());
     let secret = use_secret();
     let password = use_secret();
@@ -100,6 +107,23 @@ pub fn CreateSheet(import: bool) -> Element {
     } else {
         "mainnet".to_string()
     };
+
+    let from_key = import && *method.read() == "private_key";
+    let scheme = if from_key { key_scheme } else { phrase_scheme };
+    let schemes = scheme_choices(
+        parsed,
+        if from_key {
+            AddBy::PrivateKey
+        } else {
+            phrase_by
+        },
+    );
+    let scheme_value = valid_choice(schemes, Some(scheme.read().as_str()));
+    let post_quantum = scheme_value == "mldsa65";
+    let scheme_options: Vec<(String, String)> = schemes
+        .iter()
+        .map(|(v, l)| (v.to_string(), l.to_string()))
+        .collect();
 
     let has_networks = !networks.is_empty();
     let submit = {
@@ -140,6 +164,7 @@ pub fn CreateSheet(import: bool) -> Element {
                 if has_networks {
                     args = args.text("network", &network_value);
                 }
+                args = args.opt("signature_scheme", &scheme_value);
             }
             if import && !from_backup {
                 args = args.text(&method.read(), secret.read().trim());
@@ -185,6 +210,15 @@ pub fn CreateSheet(import: bool) -> Element {
                         button { class: "primary", onclick: move |_| state.open(Sheet::SeedPhrase), "Show recovery phrase" }
                         button { class: "secondary", onclick: move |_| state.close(), "Do it later" }
                     } else {
+                        div { class: "address", "{text(&answer, \"address\")}" }
+                        if text(&answer, "blockchain") == Blockchain::Sui.display_name() {
+                            if let Some(post_quantum) = answer.get("post_quantum").and_then(Value::as_bool) {
+                                QuantumBadge { post_quantum }
+                            }
+                            if !from_backup {
+                                Notice { "Not the address you expected? Import it again under another name and choose the other wallet type." }
+                            }
+                        }
                         button { class: "primary", onclick: move |_| state.close(), "Go to wallet" }
                     }
                 },
@@ -208,6 +242,20 @@ pub fn CreateSheet(import: bool) -> Element {
                         SelectField { label: "Blockchain", value: chain, options: chain_options() }
                         if has_networks {
                             SelectField { label: "Network", value: network, options: networks.clone() }
+                        }
+                        if !scheme_options.is_empty() {
+                            SelectField { key: "{from_key}", label: "Wallet type", value: scheme, options: scheme_options.clone() }
+                            if post_quantum {
+                                Notice { "Stays safe against quantum computers. Some apps and wallets cannot read these signatures yet; choose Standard if you need one of those." }
+                                Notice { warn: true, "{BETA_HINT}" }
+                            } else if !import {
+                                Notice { "Works with every Sui app and wallet, but is not safe against future quantum computers." }
+                            }
+                            if from_key {
+                                p { class: "sub hint", "A suiprivkey… key names its own type. A hex key does not: it is read as Standard unless you choose Post-quantum." }
+                            } else if import {
+                                p { class: "sub hint", "Choose the type the wallet was created with: the same phrase gives a different address for each." }
+                            }
                         }
                     }
                     if from_backup {

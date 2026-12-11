@@ -24,10 +24,13 @@ use crate::eth::u256::U256;
 use crate::eth::wallet::{VaultContents, validate_export_key, validate_password};
 use crate::http::HttpClient;
 use crate::json::Value;
+use crate::signature_scheme::SignatureScheme;
+use crate::solana::network::SolanaNetwork;
 use crate::solana::swap::SolanaSwapSettings;
 use crate::solana::wallet::SolanaVault;
 use crate::store::{Store, WalletRecord, validate_wallet_name, write_new_private_file};
 use crate::sui::cetus::CetusSettings;
+use crate::sui::network::SuiNetwork;
 use crate::sui::wallet::SuiVault;
 use crate::vault;
 use crate::walletconnect::manager::WcManager;
@@ -37,6 +40,7 @@ use crate::zip;
 mod bitcoin;
 #[cfg(test)]
 mod bitcoin_tests;
+mod network_choice;
 mod solana;
 mod solana_swap;
 #[cfg(test)]
@@ -124,6 +128,8 @@ pub struct WalletService {
     pub(crate) wc: RefCell<WcManager>,
     limiter: RefCell<AttemptLimiter>,
     iterations: u32,
+    /// The network a Sui or Solana wallet uses for the call being run; see `on_network`.
+    call_network: RefCell<Option<String>>,
     swap: SwapSettings,
     cetus: CetusSettings,
     solana_swap: SolanaSwapSettings,
@@ -244,6 +250,7 @@ impl WalletService {
             )))),
             limiter: RefCell::new(AttemptLimiter::default()),
             iterations: vault::DEFAULT_ITERATIONS,
+            call_network: RefCell::new(None),
             swap: SwapSettings::default(),
             cetus: CetusSettings::default(),
             solana_swap: SolanaSwapSettings::default(),
@@ -342,7 +349,19 @@ impl WalletService {
         if record.blockchain != Blockchain::Sui {
             return Err(Self::wrong_chain(&record, Blockchain::Sui));
         }
-        let contents = self.unseal_with(name, now, SuiVault::unseal(&record.vault, password))?;
+        let mut contents =
+            self.unseal_with(name, now, SuiVault::unseal(&record.vault, password))?;
+        if record.scheme != contents.scheme {
+            return Err(format!(
+                "the wallet file labels '{}' as {}, but its encrypted vault holds an {} key; the file was changed outside this wallet, so it is not used",
+                record.name,
+                record.scheme.id(),
+                contents.scheme.id()
+            ));
+        }
+        if let Some(network) = &*self.call_network.borrow() {
+            contents.network = SuiNetwork::parse(network)?;
+        }
         Ok((record, contents))
     }
 
@@ -356,7 +375,11 @@ impl WalletService {
         if record.blockchain != Blockchain::Solana {
             return Err(Self::wrong_chain(&record, Blockchain::Solana));
         }
-        let contents = self.unseal_with(name, now, SolanaVault::unseal(&record.vault, password))?;
+        let mut contents =
+            self.unseal_with(name, now, SolanaVault::unseal(&record.vault, password))?;
+        if let Some(network) = &*self.call_network.borrow() {
+            contents.network = SolanaNetwork::parse(network)?;
+        }
         Ok((record, contents))
     }
 
@@ -450,20 +473,37 @@ impl WalletService {
         password: &str,
         network: Option<&str>,
     ) -> Result<Value, String> {
+        self.create_wallet_with(blockchain, name, password, network, None)
+    }
+
+    /// `signature_scheme` applies to Sui wallets only: `mldsa65` (default), which is post-quantum,
+    /// or `ed25519`.
+    pub fn create_wallet_with(
+        &self,
+        blockchain: &str,
+        name: &str,
+        password: &str,
+        network: Option<&str>,
+        signature_scheme: Option<&str>,
+    ) -> Result<Value, String> {
         let chain = Blockchain::parse(blockchain)?;
         let name = validate_wallet_name(name)?;
         validate_password(password)?;
         Self::check_network_arg(chain, network)?;
+        let scheme = Self::scheme_arg(chain, signature_scheme)?;
         if self.store.exists(&name) {
             return Err(format!("a wallet named '{name}' already exists"));
         }
-        match chain {
+        let created = match chain {
             Blockchain::Ethereum => {
                 let contents = VaultContents::create_new()?;
                 self.store_new_wallet(chain, name, password, &contents, "created")
             }
             Blockchain::Sui => {
-                let contents = SuiVault::create_new(Self::sui_network_arg(network)?)?;
+                let contents = SuiVault::create_new(
+                    Self::sui_network_arg(network)?,
+                    scheme.unwrap_or(SignatureScheme::for_new_wallet(chain)),
+                )?;
                 self.sui_store_new(name, password, &contents, "created")
             }
             Blockchain::Solana => {
@@ -474,6 +514,33 @@ impl WalletService {
                 let contents = BitcoinVault::create_new(Self::bitcoin_network_arg(network)?)?;
                 self.bitcoin_store_new(name, password, &contents, "created")
             }
+        }?;
+        self.with_scheme(created)
+    }
+
+    /// Adds the stored wallet's signature scheme, and whether it is post-quantum, to an answer
+    /// that has its `name`.
+    fn with_scheme(&self, answer: Value) -> Result<Value, String> {
+        let name = answer
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let scheme = self.store.load(name)?.scheme;
+        Ok(merge(answer, scheme.fields()))
+    }
+
+    /// Only Sui wallets have a choice of signature scheme.
+    fn scheme_arg(
+        chain: Blockchain,
+        scheme: Option<&str>,
+    ) -> Result<Option<SignatureScheme>, String> {
+        match (chain, scheme) {
+            (_, None) => Ok(None),
+            (Blockchain::Sui, s) => Self::sui_scheme_arg(s),
+            (other, Some(_)) => Err(format!(
+                "'signature_scheme' applies to Sui wallets only; {} has no post-quantum signatures to choose",
+                other.display_name()
+            )),
         }
     }
 
@@ -497,6 +564,30 @@ impl WalletService {
         private_key: Option<&str>,
         network: Option<&str>,
     ) -> Result<Value, String> {
+        self.import_wallet_with(
+            blockchain,
+            name,
+            password,
+            seed_phrase,
+            private_key,
+            network,
+            None,
+        )
+    }
+
+    /// `signature_scheme` (Sui only) says which key a seed phrase or hex key stands for; the
+    /// default is `ed25519`. A `suiprivkey` names its own scheme.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_wallet_with(
+        &self,
+        blockchain: &str,
+        name: &str,
+        password: &str,
+        seed_phrase: Option<&str>,
+        private_key: Option<&str>,
+        network: Option<&str>,
+        signature_scheme: Option<&str>,
+    ) -> Result<Value, String> {
         self.import_checked(
             blockchain,
             name,
@@ -504,6 +595,7 @@ impl WalletService {
             seed_phrase,
             private_key,
             network,
+            signature_scheme,
             None,
         )
     }
@@ -518,7 +610,8 @@ impl WalletService {
         }
     }
 
-    /// `import_wallet_on`, optionally checking that the secret gives the `expected` address.
+    /// `import_wallet_with`, optionally checking that the secret gives the `expected` address.
+    #[allow(clippy::too_many_arguments)]
     fn import_checked(
         &self,
         blockchain: &str,
@@ -527,16 +620,18 @@ impl WalletService {
         seed_phrase: Option<&str>,
         private_key: Option<&str>,
         network: Option<&str>,
+        signature_scheme: Option<&str>,
         expected: Option<&str>,
     ) -> Result<Value, String> {
         let chain = Blockchain::parse(blockchain)?;
         let name = validate_wallet_name(name)?;
         validate_password(password)?;
         Self::check_network_arg(chain, network)?;
+        let scheme = Self::scheme_arg(chain, signature_scheme)?;
         if seed_phrase.is_some() == private_key.is_some() {
             return Err("provide exactly one of seed_phrase or private_key".to_string());
         }
-        match chain {
+        let imported = match chain {
             Blockchain::Ethereum => {
                 if private_key.is_some_and(|k| k.trim().starts_with("suiprivkey")) {
                     return Err(
@@ -557,8 +652,12 @@ impl WalletService {
             Blockchain::Sui => {
                 let sui_network = Self::sui_network_arg(network)?;
                 let contents = match (seed_phrase, private_key) {
-                    (Some(s), None) => SuiVault::from_mnemonic(s, sui_network)?,
-                    (None, Some(k)) => SuiVault::from_private_key(k, sui_network)?,
+                    (Some(s), None) => SuiVault::from_mnemonic(
+                        s,
+                        sui_network,
+                        scheme.unwrap_or(SignatureScheme::Ed25519),
+                    )?,
+                    (None, Some(k)) => SuiVault::from_private_key(k, sui_network, scheme)?,
                     _ => unreachable!("exactly one secret was checked above"),
                 };
                 Self::check_expected_address(expected, &contents.address()?.to_string())?;
@@ -593,7 +692,26 @@ impl WalletService {
                 }
                 self.bitcoin_store_new(name, password, &contents, "imported")
             }
+        }?;
+        let imported = self.with_scheme(imported)?;
+        // New wallets are post-quantum but phrases and hex keys are read as Ed25519, so say what
+        // was assumed. Other keys name their own scheme.
+        let unnamed = match private_key {
+            Some(key) => hex::strip_prefix(key.trim()).len() == 64,
+            None => true,
+        };
+        if chain == Blockchain::Sui && unnamed && scheme.is_none() {
+            return Ok(merge(
+                imported,
+                vec![(
+                    "scheme_note",
+                    Value::str(
+                        "Imported as a standard (Ed25519) wallet, which most existing Sui wallets are. If this is not the address you expected, the wallet may be post-quantum (as create_wallet makes them by default): import it again under another name with signature_scheme \"mldsa65\".",
+                    ),
+                )],
+            ));
         }
+        Ok(imported)
     }
 
     /// Only Sui, Solana and Bitcoin wallets take a `network`; a bad one is refused before
@@ -622,6 +740,7 @@ impl WalletService {
         let record = WalletRecord {
             name: name.clone(),
             blockchain: chain,
+            scheme: SignatureScheme::default_for(chain),
             vault: contents.seal(password, self.iterations)?,
         };
         self.store.create(&record)?;
@@ -640,11 +759,13 @@ impl WalletService {
             Value::Array(
                 wallets
                     .into_iter()
-                    .map(|(name, chain)| {
-                        Value::object(vec![
+                    .map(|(name, chain, scheme)| {
+                        let mut pairs = vec![
                             ("name", Value::String(name)),
                             ("blockchain", Value::str(chain.display_name())),
-                        ])
+                        ];
+                        pairs.extend(scheme.fields());
+                        Value::object(pairs)
                     })
                     .collect(),
             ),
@@ -680,6 +801,11 @@ impl WalletService {
     }
 
     pub fn get_address(&self, name: &str, password: &str) -> Result<Value, String> {
+        let answer = self.address_of(name, password)?;
+        self.with_scheme(answer)
+    }
+
+    fn address_of(&self, name: &str, password: &str) -> Result<Value, String> {
         match self.chain_of(name, password)? {
             Blockchain::Sui => return self.sui_address(name, password),
             Blockchain::Solana => return self.solana_address(name, password),
@@ -937,6 +1063,8 @@ impl WalletService {
             seed_phrase,
             private_key,
             field("network"),
+            // Exports of other blockchains may name their only scheme, which is not a choice.
+            field("scheme").filter(|_| blockchain == Blockchain::Sui.id()),
             field("address"),
         )?;
         let exported_as = field("name").unwrap_or_default();

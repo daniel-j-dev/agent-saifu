@@ -5,6 +5,7 @@ use std::time::Duration;
 use dioxus::prelude::*;
 
 use crate::backend::Backend;
+use crate::images::use_wallet_icons;
 use crate::pages::{ActivityPage, SettingsPage, WalletPage};
 use crate::sheets::SheetHost;
 use crate::state::{AppState, Sheet, Tab};
@@ -19,6 +20,7 @@ const POLL_EVERY: Duration = Duration::from_secs(3);
 pub fn App() -> Element {
     let backend = use_context_provider(Backend::start);
     let state = use_context_provider(AppState::new);
+    use_wallet_icons(state);
 
     use_future({
         let backend = backend.clone();

@@ -1,7 +1,5 @@
 //! Tests for Sui wallets through the service and the MCP tools, against a scripted Sui node.
 
-use sui_crypto::SuiVerifier;
-use sui_crypto::ed25519::Ed25519VerifyingKey;
 use sui_sdk_types::{Command, Input, TransactionKind, UserSignature};
 
 use super::*;
@@ -29,7 +27,7 @@ fn key_hex() -> String {
 }
 
 fn vault() -> SuiVault {
-    SuiVault::from_private_key(&key_hex(), crate::sui::network::SuiNetwork::Mainnet).unwrap()
+    SuiVault::from_private_key(&key_hex(), crate::sui::network::SuiNetwork::Mainnet, None).unwrap()
 }
 
 fn wallet_address() -> String {
@@ -189,8 +187,7 @@ fn submitted(f: &Fx) -> (sui_sdk_types::Transaction, UserSignature) {
 
 fn assert_signed_by_wallet(transaction: &sui_sdk_types::Transaction, signature: &UserSignature) {
     let key = vault().signer().unwrap();
-    let verifier = Ed25519VerifyingKey::new(&key.public_key()).unwrap();
-    verifier.verify_transaction(transaction, signature).unwrap();
+    key.verify_transaction(transaction, signature).unwrap();
 }
 
 fn commands(transaction: &sui_sdk_types::Transaction) -> Vec<Command> {
@@ -221,7 +218,7 @@ fn creating_a_sui_wallet_returns_a_sui_address_and_its_network() {
 }
 
 #[test]
-fn wallets_can_be_bound_to_testnet_or_devnet_and_networks_are_validated() {
+fn wallets_can_start_on_testnet_or_devnet_and_networks_are_validated() {
     let f = build(SuiMock::new(), |s| s);
     let out = f
         .service
@@ -485,14 +482,101 @@ fn renaming_and_deleting_work_with_the_password() {
 }
 
 #[test]
-fn list_networks_shows_the_one_bound_network() {
+fn list_networks_shows_every_network_and_marks_the_current_one() {
     let f = build(SuiMock::new(), |s| s);
     import(&f);
     let out = f.service.view_networks("w", PW).unwrap();
     let networks = field(&out, &["networks"]).as_array().unwrap();
-    assert_eq!(networks.len(), 1);
-    assert_eq!(text(&networks[0], &["name"]), "mainnet");
+    let current: Vec<_> = networks
+        .iter()
+        .map(|n| {
+            (
+                text(n, &["name"]),
+                field(n, &["current"]) == &Value::Bool(true),
+            )
+        })
+        .collect();
+    assert_eq!(
+        current,
+        [("mainnet", true), ("testnet", false), ("devnet", false)]
+    );
     assert_eq!(text(&networks[0], &["chain"]), "sui:mainnet");
+}
+
+// ---- objects ----------------------------------------------------------------------------------------
+
+fn objects_node() -> SuiMock {
+    let id = "22".repeat(32);
+    SuiMock::new()
+        .data(
+            "objects(first: $n, after: $after) { pageInfo { hasNextPage endCursor } edges",
+            &format!(
+                r#"{{"address":{{"objects":{{"pageInfo":{{"hasNextPage":false}},"edges":[
+                {{"cursor":"c1","node":{{"address":"0x{id}","version":7,"hasPublicTransfer":true,"contents":{{"type":{{"repr":"0x5::walrus::Nft"}},"json":{{}},"display":{{"output":{{"name":"Walrus","description":"A walrus","image_url":"https://a.io/w.png"}}}}}}}}}},
+                {{"cursor":"c2","node":{{"address":"0x{id}","version":8,"hasPublicTransfer":false,"contents":{{"type":{{"repr":"0x5::badge::Badge"}},"json":{{}},"display":{{"output":{{"image_url":"data:image/svg+xml,<svg></svg>"}}}}}}}}}}]}}}}}}"#
+            ),
+        )
+        .extend(node(&[], 0))
+}
+
+#[test]
+fn objects_are_listed_by_the_tool_and_by_an_unlocked_view() {
+    let f = build(objects_node(), |s| s);
+    import(&f);
+    let view = f.service.public_view("w", PW).unwrap();
+    let shown = f.service.objects_of_view(&view, 20, None).unwrap();
+    let mut toolbox_args = Value::object(vec![
+        ("wallet_name", Value::str("w")),
+        ("password", Value::str(PW)),
+        ("limit", Value::int(20)),
+    ]);
+    let toolbox = Toolbox::new(f.service);
+    let answer = toolbox
+        .call("list_sui_objects", Some(&toolbox_args))
+        .unwrap();
+    let body = field(&answer, &["content"]).as_array().unwrap();
+    let out = json::parse(text(&body[0], &["text"])).unwrap();
+    assert_eq!(text(&out, &["address"]), wallet_address());
+    assert_eq!(text(&out, &["count"]), "2");
+    assert_eq!(field(&out, &["next_cursor"]), &Value::Null);
+    let objects = field(&out, &["objects"]).as_array().unwrap();
+    assert_eq!(text(&objects[0], &["name"]), "Walrus");
+    assert_eq!(text(&objects[0], &["description"]), "A walrus");
+    assert_eq!(text(&objects[0], &["image_url"]), "https://a.io/w.png");
+    assert!(
+        text(&objects[0], &["explorer_url"]).starts_with("https://suiscan.xyz/mainnet/object/0x22")
+    );
+    // A picture kept on-chain is only announced to an agent, but shown by the app.
+    assert_eq!(field(&objects[1], &["image_on_chain"]), &Value::Bool(true));
+    assert!(objects[1].get("image_url").is_none());
+    let in_app = field(&shown, &["objects"]).as_array().unwrap();
+    assert!(text(&in_app[1], &["image_url"]).starts_with("data:image/svg+xml"));
+
+    for limit in [0, 51] {
+        if let Value::Object(pairs) = &mut toolbox_args {
+            pairs[2].1 = Value::int(limit);
+        }
+        let refused = toolbox
+            .call("list_sui_objects", Some(&toolbox_args))
+            .unwrap();
+        assert_eq!(field(&refused, &["isError"]), &Value::Bool(true));
+    }
+}
+
+#[test]
+fn only_sui_wallets_have_objects_and_the_password_is_needed() {
+    let f = build(objects_node(), |s| s);
+    import(&f);
+    assert!(
+        f.service
+            .sui_objects("w", "wrong-password", 20, None)
+            .is_err()
+    );
+    f.service.create_wallet("ethereum", "eth", PW).unwrap();
+    let err = f.service.sui_objects("eth", PW, 20, None).unwrap_err();
+    assert!(err.contains("Ethereum"), "{err}");
+    let view = f.service.public_view("eth", PW).unwrap();
+    assert!(f.service.objects_of_view(&view, 20, None).is_err());
 }
 
 // ---- balances ---------------------------------------------------------------------------------------
@@ -1258,62 +1342,83 @@ fn signing_with_broadcast_submits_after_a_successful_dry_run() {
 }
 
 #[test]
-fn broadcast_is_refused_when_the_dry_run_fails_but_plain_signing_warns() {
+fn nothing_is_signed_unless_the_dry_run_succeeds() {
     let failing = effects_data(
         "simulateTransaction",
         "FAILURE",
         Some("ObjectVersionStale"),
         &[],
     );
-    let f = build(
-        SuiMock::new()
-            .data("simulateTransaction", &failing)
-            .extend(node(&[(1, 5_000_000_000)], 0)),
-        |s| s,
-    );
-    import(&f);
-    let bytes = tx::encode(&own_transaction(5_000_000)).unwrap();
-    let err = f
-        .service
-        .sui_sign_transaction("w", PW, &bytes, true)
-        .unwrap_err();
-    assert!(
-        err.contains("dry run") && err.contains("ObjectVersionStale"),
-        "{err}"
-    );
-    assert_eq!(f.mock.post_count("executeTransaction"), 0);
-    let signed = f
-        .service
-        .sui_sign_transaction("w", PW, &bytes, false)
-        .unwrap();
-    assert_eq!(text(&signed, &["status"]), "signed");
-    assert!(
-        field(&signed, &["warnings"])
-            .to_json()
-            .contains("dry run of this transaction fails")
-    );
+    for (mock, reason) in [
+        (
+            SuiMock::new().data("simulateTransaction", &failing),
+            "ObjectVersionStale",
+        ),
+        (
+            SuiMock::new().errors("simulateTransaction", "node overloaded"),
+            "node overloaded",
+        ),
+    ] {
+        let f = build(mock.extend(node(&[(1, 5_000_000_000)], 0)), |s| s);
+        import(&f);
+        let bytes = tx::encode(&own_transaction(5_000_000)).unwrap();
+        for (broadcast, start) in [(true, "not sending"), (false, "not signing")] {
+            let err = f
+                .service
+                .sui_sign_transaction("w", PW, &bytes, broadcast)
+                .unwrap_err();
+            assert!(err.starts_with(start) && err.contains(reason), "{err}");
+        }
+        assert_eq!(f.mock.post_count("executeTransaction"), 0);
+    }
 }
 
+/// Every way a transaction can say which network it is for, or not say it. The dry run succeeds
+/// throughout, so only the network check can refuse.
 #[test]
-fn an_unavailable_dry_run_blocks_broadcast_only() {
-    let f = build(
-        SuiMock::new()
-            .errors("simulateTransaction", "node overloaded")
-            .extend(node(&[(1, 5_000_000_000)], 0)),
-        |s| s,
-    );
-    import(&f);
-    let bytes = tx::encode(&own_transaction(5_000_000)).unwrap();
-    assert!(
-        f.service
-            .sui_sign_transaction("w", PW, &bytes, true)
-            .is_err()
-    );
-    let signed = f
-        .service
-        .sui_sign_transaction("w", PW, &bytes, false)
-        .unwrap();
-    assert_eq!(text(&signed, &["dry_run", "status"]), "unavailable");
+fn transactions_usable_on_another_network_are_refused() {
+    use sui_sdk_types::TransactionExpiration as Expiration;
+    let f = funded();
+    let during = |chain: &str| Expiration::ValidDuring {
+        min_epoch: Some(1),
+        max_epoch: Some(1),
+        min_timestamp: None,
+        max_timestamp: None,
+        chain: chain.parse().unwrap(),
+        nonce: 1,
+    };
+    let validity = |chain: &str| Expiration::Validity {
+        min_epoch: Some(1),
+        max_epoch: Some(1),
+        min_timestamp: None,
+        max_timestamp: None,
+        chain: chain.parse().unwrap(),
+        nonce: 1,
+        allowed_proposers: None,
+    };
+    let sign = |expiration: Expiration, gas_coins: bool| {
+        let mut transaction = own_transaction(5_000_000);
+        transaction.expiration = expiration;
+        if !gas_coins {
+            transaction.gas_payment.objects.clear();
+        }
+        let bytes = tx::encode(&transaction).unwrap();
+        f.service.sui_sign_transaction("w", PW, &bytes, false)
+    };
+    for gas_coins in [true, false] {
+        for named in [during(TESTNET), validity(TESTNET)] {
+            let err = sign(named, gas_coins).unwrap_err();
+            assert!(err.contains("different Sui network"), "{err}");
+        }
+        sign(during(MAINNET), gas_coins).unwrap();
+        sign(validity(MAINNET), gas_coins).unwrap();
+    }
+    // Gas coins exist on one network; without them nothing ties the transaction to one.
+    for unnamed in [Expiration::None, Expiration::Epoch(2000)] {
+        sign(unnamed.clone(), true).unwrap();
+        let err = sign(unnamed, false).unwrap_err();
+        assert!(err.contains("does not name the Sui network"), "{err}");
+    }
 }
 
 #[test]
@@ -1378,12 +1483,7 @@ fn personal_messages_are_signed_with_the_personal_message_intent() {
     );
     let signature = UserSignature::from_base64(text(&out, &["signature"])).unwrap();
     let key = vault().signer().unwrap();
-    let verifier = Ed25519VerifyingKey::new(&key.public_key()).unwrap();
-    verifier
-        .verify_personal_message(
-            &sui_sdk_types::PersonalMessage(b"hello sui".as_slice().into()),
-            &signature,
-        )
+    key.verify_personal_message(b"hello sui", &signature)
         .unwrap();
     let hex_signed = f
         .service
@@ -2200,7 +2300,7 @@ fn the_tools_drive_a_sui_wallet_end_to_end() {
         r#"{"wallet_name":"S","password":"correct-horse-battery"}"#,
     );
     assert!(!err);
-    assert_eq!(field(&out, &["networks"]).as_array().unwrap().len(), 1);
+    assert_eq!(field(&out, &["networks"]).as_array().unwrap().len(), 3);
 }
 
 #[test]
@@ -2510,4 +2610,6 @@ fn passwords_and_secrets_never_appear_in_sui_output_or_errors() {
     }
 }
 
+mod network;
+mod post_quantum;
 mod wc;

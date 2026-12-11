@@ -213,6 +213,7 @@ impl WalletService {
         let record = WalletRecord {
             name: name.clone(),
             blockchain: Blockchain::Bitcoin,
+            scheme: SignatureScheme::default_for(Blockchain::Bitcoin),
             vault: contents.seal(password, self.iterations)?,
         };
         self.store.create(&record)?;

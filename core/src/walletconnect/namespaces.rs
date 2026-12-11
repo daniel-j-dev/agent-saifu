@@ -457,7 +457,7 @@ pub fn plan_sui_approval(proposal: &ProposalData, chain: &str) -> Result<SuiAppr
         .collect();
     if !others.is_empty() {
         return Err(format!(
-            "the dapp requires {} but this wallet is on {chain}; a Sui wallet is bound to one network",
+            "the dapp requires {} but this wallet is on {chain}; use switch_network, or pass 'network' for this call",
             others.join(", ")
         ));
     }
@@ -513,17 +513,14 @@ pub fn plan_sui_approval(proposal: &ProposalData, chain: &str) -> Result<SuiAppr
     })
 }
 
-/// Base64 of the Sui public key with the Ed25519 flag byte in front, as `sui_getAccounts` returns.
-pub fn sui_pubkey_text(public_key: &[u8; 32]) -> String {
-    let mut flagged = vec![0u8];
-    flagged.extend_from_slice(public_key);
-    crate::crypto::base64::encode(&flagged)
-}
-
-/// The `sui_getAccounts` answer: `[{pubkey, address}]`.
-pub fn sui_accounts_value(public_key: &[u8; 32], address: &str) -> Value {
+/// The `sui_getAccounts` answer: `[{pubkey, address}]`. The public key is given with its scheme's
+/// flag byte in front, and is sent as base64 of both.
+pub fn sui_accounts_value(flagged_public_key: &[u8], address: &str) -> Value {
     Value::Array(vec![Value::object(vec![
-        ("pubkey", Value::String(sui_pubkey_text(public_key))),
+        (
+            "pubkey",
+            Value::String(crate::crypto::base64::encode(flagged_public_key)),
+        ),
         ("address", Value::str(address)),
     ])])
 }
@@ -554,7 +551,7 @@ pub struct SolanaApproval {
     pub events: Vec<String>,
 }
 
-/// Checks a proposal against a Solana wallet bound to `network`.
+/// Checks a proposal against a Solana wallet using `network`.
 pub fn plan_solana_approval(
     proposal: &ProposalData,
     network: SolanaNetwork,
@@ -586,7 +583,7 @@ pub fn plan_solana_approval(
         .collect();
     if !others.is_empty() {
         return Err(format!(
-            "the dapp requires {} but this wallet is on Solana {}; a Solana wallet is bound to one cluster",
+            "the dapp requires {} but this wallet is on Solana {}; use switch_network, or pass 'network' for this call",
             others.join(", "),
             network.id()
         ));
@@ -804,16 +801,14 @@ mod tests {
 
     #[test]
     fn sui_accounts_carry_the_flagged_public_key() {
-        let v = sui_accounts_value(&[7u8; 32], "0x1");
-        let key = v.as_array().unwrap()[0]
-            .get("pubkey")
-            .unwrap()
-            .as_str()
-            .unwrap();
-        let raw = crate::crypto::base64::decode(key).unwrap();
-        assert_eq!(raw.len(), 33);
-        assert_eq!(raw[0], 0);
-        assert_eq!(&raw[1..], &[7u8; 32]);
+        for (flag, len) in [(0u8, 32), (7, 1952)] {
+            let mut flagged = vec![flag];
+            flagged.resize(1 + len, 9);
+            let v = sui_accounts_value(&flagged, "0x1");
+            let account = &v.as_array().unwrap()[0];
+            let key = account.get("pubkey").unwrap().as_str().unwrap();
+            assert_eq!(crate::crypto::base64::decode(key).unwrap(), flagged);
+        }
     }
 
     #[test]

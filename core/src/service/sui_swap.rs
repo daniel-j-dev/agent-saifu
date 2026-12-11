@@ -52,11 +52,11 @@ impl WalletService {
 
     fn sui_swap_plan(&self, s: &Session<'_>, p: &SwapParams) -> Result<SwapPlan, String> {
         if p.from_chain_id != 0 || p.to_chain_id != 0 {
-            return Err("from_chain_id and to_chain_id are Ethereum parameters; a Sui wallet swaps on the one network it is bound to".to_string());
+            return Err("from_chain_id and to_chain_id are Ethereum parameters; a Sui wallet swaps on mainnet and needs neither".to_string());
         }
         if !s.network.is_mainnet() {
             return Err(format!(
-                "Cetus swaps are only available on Sui mainnet; this wallet is bound to {}",
+                "Cetus swaps are only available on Sui mainnet; this call is on {}; use switch_network, or pass network \"mainnet\" for this call",
                 s.network.id()
             ));
         }
