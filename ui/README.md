@@ -27,9 +27,9 @@ Wallets are stored in `$AGENT_SAIFU_HOME` (default `~/.agent-saifu`, the same pl
 | Create, import (recovery phrase, private key or encrypted backup ZIP), switch, rename, remove wallets; each shows whether it is post-quantum safe, and new Sui wallets are by default (standard is an option) | Wallet pill / ▦ button, Settings → Manage wallets |
 | Unlock to see address (with a copy button) and balances, with coin icons | Wallet tab (◉ / ⊘) |
 | NFTs and other objects of a Sui wallet, with their images, including those in its kiosks | Wallet tab → Objects |
-| Send (with review and simulation first), receive (QR), asset details | Wallet tab |
+| Send (with review and simulation first, and a MAX button), receive (QR), asset details | Wallet tab |
 | Switch a Sui or Solana wallet between Mainnet, Testnet and Devnet; a test network is labelled on the wallet card | Wallet tab → network name next to "Your assets" |
-| Swap with token search, route, fees and minimum received shown before approval, slippage setting | Swap tab |
+| Swap with token search, a MAX button, route, fees and minimum received shown before approval, slippage setting | Swap tab |
 | Refresh balances on every screen without the password | ↻ in the header |
 | Connect an app by WalletConnect link, approve or decline, disconnect | Wallet tab → Connect, Settings → Connected apps |
 | Incoming WalletConnect requests: popup at the top, listed in Activity, full transaction screen with password-gated simulation, approve or reject | Popup / Activity tab |

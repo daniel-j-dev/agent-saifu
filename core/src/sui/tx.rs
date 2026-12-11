@@ -20,7 +20,7 @@ use crate::json::Value;
 /// Sui's protocol limits.
 pub const MAX_GAS_BUDGET: u64 = 50_000_000_000;
 pub const MAX_GAS_OBJECTS: usize = 256;
-const MAX_MERGE_INPUTS: usize = 250;
+pub const MAX_MERGE_INPUTS: usize = 250;
 /// Same safety margin the official TypeScript SDK adds on top of the simulated computation cost.
 const BUDGET_OVERHEAD_UNITS: u64 = 1000;
 const MIN_BUDGET_UNITS: u64 = 2000;
@@ -42,6 +42,55 @@ impl Holdings {
     pub fn total(&self) -> u128 {
         self.coin_total() + self.address_balance
     }
+
+    /// Keeps the largest coins that fit in one transaction that moves everything; gives the total
+    /// of what had to be left out.
+    pub fn keep_movable(&mut self, coin_type: &str) -> u128 {
+        let most = if coins::is_sui(coin_type) {
+            MAX_GAS_OBJECTS
+        } else {
+            MAX_MERGE_INPUTS
+        };
+        let before = self.total();
+        self.coins.truncate(most);
+        before - self.total()
+    }
+}
+
+/// How much of a coin a transaction takes from the wallet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Take {
+    Exact(u64),
+    /// All SUI: the gas coin itself is handed over, so nothing but the fee is lost and nothing
+    /// stays behind. (When gas comes from the address balance, the unused budget stays.)
+    AllSui,
+}
+
+impl From<u64> for Take {
+    fn from(amount: u64) -> Take {
+        Take::Exact(amount)
+    }
+}
+
+/// The most SUI that can be taken as an exact amount while `budget` is kept for gas.
+pub fn max_sui_amount(sui: &Holdings, budget: u64) -> Result<u64, String> {
+    let budget128 = u128::from(budget);
+    let available = if sui.coin_total() >= budget128 {
+        sui.total()
+    } else {
+        sui.address_balance
+    };
+    available
+        .checked_sub(budget128)
+        .filter(|left| *left > 0)
+        .and_then(|left| u64::try_from(left).ok())
+        .ok_or_else(|| {
+            format!(
+                "the wallet's {} SUI does not cover the {} SUI kept for gas, so there is nothing left to swap",
+                coins::format_amount(sui.total(), coins::SUI_DECIMALS),
+                coins::format_amount(budget128, coins::SUI_DECIMALS)
+            )
+        })
 }
 
 /// Network facts every transaction needs.
@@ -256,24 +305,72 @@ pub fn insufficient(coin_type: &str, needed: u128, spend: &Holdings) -> String {
     )
 }
 
+/// Produces one coin of all the wallet's SUI; see `Take::AllSui`.
+fn extract_all_sui(
+    tx: &mut TransactionBuilder,
+    sui: &Holdings,
+    gas: &GasChoice,
+    budget: u64,
+) -> Result<Argument, String> {
+    let tag: TypeTag = struct_tag(SUI_COIN_TYPE)?.into();
+    let large = |_| "amount too large".to_string();
+    match gas {
+        GasChoice::Coins(_) => {
+            let gas_coin = tx.gas();
+            if sui.address_balance > 0 {
+                let rest = u64::try_from(sui.address_balance).map_err(large)?;
+                let withdrawn = tx.funds_withdrawal_coin(tag, rest);
+                tx.merge_coins(gas_coin, vec![withdrawn]);
+            }
+            Ok(gas_coin)
+        }
+        GasChoice::AddressBalance => {
+            let rest = sui
+                .address_balance
+                .checked_sub(u128::from(budget))
+                .filter(|rest| *rest > 0)
+                .ok_or("the wallet's SUI only covers the network fee, so there is nothing left to send")?;
+            let coin = tx.funds_withdrawal_coin(tag, u64::try_from(rest).map_err(large)?);
+            let others: Vec<Argument> = sui
+                .coins
+                .iter()
+                .take(MAX_MERGE_INPUTS)
+                .map(|c| tx.object(object_input(c)))
+                .collect();
+            if !others.is_empty() {
+                tx.merge_coins(coin, others);
+            }
+            Ok(coin)
+        }
+    }
+}
+
 /// What to do with the extracted coin: add commands that consume it.
 pub type Body<'a> = &'a dyn Fn(&mut TransactionBuilder, Argument) -> Result<(), String>;
 
-/// Builds the full transaction: extract `amount` of `coin_type`, run `body` on it, pay gas.
+/// Builds the full transaction: take `amount` of `coin_type`, run `body` on it, pay gas.
 pub fn assemble(
     sender: Address,
     env: &GasEnv,
     budget: u64,
     sui: &Holdings,
     coin_type: &str,
-    amount: u64,
+    amount: impl Into<Take>,
     spend: &Holdings,
     body: Body<'_>,
 ) -> Result<(Transaction, GasChoice), String> {
-    let also_needed = if coins::is_sui(coin_type) { amount } else { 0 };
+    let take = amount.into();
+    let also_needed = match take {
+        Take::AllSui => u64::MAX,
+        Take::Exact(amount) if coins::is_sui(coin_type) => amount,
+        Take::Exact(_) => 0,
+    };
     let gas = select_gas(sui, budget, also_needed)?;
     let mut tx = TransactionBuilder::new();
-    let coin = extract_coin(&mut tx, coin_type, amount, spend, &gas, budget)?;
+    let coin = match take {
+        Take::AllSui => extract_all_sui(&mut tx, sui, &gas, budget)?,
+        Take::Exact(amount) => extract_coin(&mut tx, coin_type, amount, spend, &gas, budget)?,
+    };
     body(&mut tx, coin)?;
     let transaction = finish(tx, sender, env, budget, &gas)?;
     Ok((transaction, gas))

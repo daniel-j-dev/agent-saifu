@@ -86,22 +86,27 @@ impl UnsignedTx {
         }
     }
 
-    /// The digest that gets signed.
-    pub fn signing_hash(&self) -> [u8; 32] {
+    /// The serialized transaction without a signature.
+    pub fn unsigned_payload(&self) -> Vec<u8> {
         let mut fields = self.base_fields();
         match self.fees {
             Fees::Eip1559 { .. } => {
                 let mut payload = vec![0x02];
                 payload.extend(rlp::encode_list(&fields));
-                keccak256(&payload)
+                payload
             }
             Fees::Legacy { .. } => {
                 fields.push(rlp::encode_u64(self.chain_id));
                 fields.push(rlp::encode_u64(0));
                 fields.push(rlp::encode_u64(0));
-                keccak256(&rlp::encode_list(&fields))
+                rlp::encode_list(&fields)
             }
         }
+    }
+
+    /// The digest that gets signed.
+    pub fn signing_hash(&self) -> [u8; 32] {
+        keccak256(&self.unsigned_payload())
     }
 
     /// Signs with `private_key`, verifying that the signature recovers to the sender.

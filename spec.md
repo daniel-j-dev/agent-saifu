@@ -66,7 +66,7 @@ A wallet given to a tool for another blockchain is refused with a clear message 
 - `get_wallet_address` (wallet_name, password) - also reports `signature_scheme` and `post_quantum`.
 - `get_wallet_balances` (wallet_name, password, optional chain_id / token_contracts) - each asset with amount, USDC value, and chain ID, across all of the wallet's networks. Checks the native coin, a built-in list of well-known tokens, tokens saved with `add_token`, and any token contracts you pass for a one-off check. `usdc_value` is null when no real market price exists (testnets, unlisted tokens).
 - `list_sui_objects` (wallet_name, password, optional limit / cursor) - Sui only; the objects a wallet holds besides coins, with object ID, type, name, description, image URL, whether the type allows transfers, and the kiosk it sits in. See "Objects" under "Sui wallets".
-- `send_asset` (wallet_name, chain_id, asset = `native` or token contract, to, amount, password) - signs and broadcasts. Bitcoin: `asset` is `native`, `amount` is in BTC, and optional `fee_rate` (sat/vB) or `confirmation_target` (blocks) chooses the fee. Solana: optional `priority_fee` (whole SOL, total). Sui: optional `gas_budget` (whole SUI).
+- `send_asset` (wallet_name, chain_id, asset = `native` or token contract, to, amount *or* max, password) - signs and broadcasts. `max=true` sends as much as possible (see "Sending and swapping everything"). Bitcoin: `asset` is `native`, `amount` is in BTC, and optional `fee_rate` (sat/vB) or `confirmation_target` (blocks) chooses the fee. Solana: optional `priority_fee` (whole SOL, total). Sui: optional `gas_budget` (whole SUI).
 - `sign_contract_transaction` (wallet_name, chain_id, password, to, data, optional value / gas_limit / broadcast) - signs a smart-contract call; only broadcasts if `broadcast=true`. Decodes token transfers/approvals and warns about unlimited approvals.
 - `sign_personal_message` (wallet_name, password, message, optional message_format = `text` / `hex` / `base64`) - added for Sui's Wallet Standard `signPersonalMessage` and offered for both blockchains: Ethereum signs with EIP-191 `personal_sign`; Sui signs with Sui's personal-message intent. Nothing is sent and no network access is needed. The response shows the message text (or "(binary data)").
 - `estimate_gas_fee` (wallet_name, chain_id, password, to, optional value / data, or asset + amount) - gas, fee in native currency and USDC. Bitcoin: `to` + `amount` for the exact fee of a payment, or nothing for the current rates by confirmation target.
@@ -79,7 +79,7 @@ A wallet given to a tool for another blockchain is refused with a clear message 
 - `switch_network` (wallet_name, password, network) - Sui and Solana wallets: use `mainnet`, `testnet` or `devnet` from now on. See "Switching networks (Sui and Solana)".
 - `add_token` (wallet_name, chain_id, contract, password) - added beyond the original list; saves an ERC-20 token to the wallet on that network (any network the wallet has). The contract is checked on-chain and its symbol and decimals are read from it. Added tokens always appear in `get_wallet_balances`, even at zero. Stored in the encrypted vault; max 50 per network.
 - `remove_token` (wallet_name, chain_id, contract, password) - added beyond the original list; stops tracking an added token (no funds move). Built-in well-known tokens cannot be removed.
-- `get_swap_quote` (wallet_name, password, from_chain_id, from_token, to_chain_id, to_token, amount, optional slippage_bps / to_address) - added by request; previews a swap (OpenOcean on Ethereum, Cetus on Sui, Jupiter on Solana; not available for Bitcoin) without signing or sending anything: how much of the new token you will get (expected and guaranteed minimum), the fees (service fee, estimated network fee), the route, price impact, and whether an approval or more balance is needed.
+- `get_swap_quote` (wallet_name, password, from_chain_id, from_token, to_chain_id, to_token, amount *or* max, optional slippage_bps / to_address) - added by request; previews a swap (OpenOcean on Ethereum, Cetus on Sui, Jupiter on Solana; not available for Bitcoin) without signing or sending anything: how much of the new token you will get (expected and guaranteed minimum), the fees (service fee, estimated network fee), the route, price impact, and whether an approval or more balance is needed.
 - `swap_tokens` (same parameters plus optional min_receive) - swaps and broadcasts (Ethereum: OpenOcean; Sui: Cetus; Solana: Jupiter). Tokens are a contract address or `native`. If the sold token needs an approval, exactly the sold amount is approved first (a non-zero allowance is reset to zero first, as USDT requires) and confirmed before the swap is sent. `min_receive` is a safety floor: if the fresh quote's guaranteed minimum is lower, nothing is sent.
 - `view_seed_phrase`, `view_private_key` (wallet_name, password)
 - `export_wallet` (wallet_name, password, encryption_key, optional file_name) - writes a ZIP to `exports/` whose single entry (`agent-saifu-wallet-export.json`) is the seed phrase and private key encrypted with MetaMask's vault scheme under the given key. Never overwrites files. The ZIP itself has no ZIP password; the entry is a MetaMask-style vault (`{data, iv, salt, keyMetadata}`, PBKDF2-HMAC-SHA256 + AES-256-GCM). **To open it later you need only the ZIP and the `encryption_key` used when exporting.** The wallet's password is needed only to create the export, not to open it, and neither key is stored anywhere, so a lost `encryption_key` cannot be recovered. The key must be at least 12 characters.
@@ -93,6 +93,21 @@ A wallet given to a tool for another blockchain is refused with a clear message 
 - `wc_review_request` (request_id, wallet_name, password, chain_id for Ethereum wallets) - the expected costs and outcome. For transactions: a dry run (would it succeed or revert), what is sent or approved in plain language (`expected_outcome`), the network fee (max and expected, in the native coin and USDC), and whether the wallet can afford it. For messages and typed data: exactly what would be signed, with warnings. Signs and sends nothing.
 - `wc_approve_request` (request_id, wallet_name, password, chain_id for Ethereum wallets) - signs and answers the dapp. `eth_sendTransaction` is signed and broadcast; `eth_signTransaction` only signs; `personal_sign` and `eth_signTypedData(_v4)` return a signature. Sui methods are listed under "WalletConnect (any dapp)", as are the Solana ones.
 - `wc_reject_request` (request_id, optional reason) - tells the dapp the user rejected it. Nothing is signed. No password.
+
+### Sending and swapping everything (`max`)
+
+`send_asset`, `swap_tokens`, `get_swap_quote`, `simulate_transaction` and `estimate_gas_fee` take `max` (true / false) instead of `amount`. The wallet then works out the most it can send or sell, so an agent never has to calculate a fee. Giving both, or neither, is an error. The answer has `max: true`, the `amount` and `asset`, and `warnings`. The app has a MAX button on its send and swap screens.
+
+- **Warning.** For the coin that pays the network fees (ETH and other EVM coins, SUI, SOL), the answer, and the app as soon as MAX is pressed, warn that the wallet will not have enough left for gas afterwards. Agents are told to say so before sending. Tokens need no such warning. Bitcoin says that the wallet is emptied.
+- **Sending.**
+  - Ethereum and layer 2s: the balance less the highest fee the transaction can cost (gas limit x maximum gas price), plus one and a half times the data fee on OP Stack chains and Scroll, read from their fee contract. The part of the fee that is not used stays in the wallet.
+  - Sui: the gas coin itself is handed over, with the address balance merged in, so nothing stays behind. If the wallet's SUI is only an address balance, the unused part of the gas budget stays. At most 256 coin objects (250 for other coins) fit in one transaction; a warning says what is left.
+  - Solana: exactly the balance less the fee, because an account may end with nothing but not with less than the rent-exempt minimum. Of a token split over several accounts, the fullest one is emptied and a warning says what is left.
+  - Bitcoin: every spendable coin that is worth its own fee, in one payment without change. Unconfirmed incoming payments are not included.
+- **Swapping.** Tokens: the whole balance (Solana: of the standard token account). The network's own coin: the balance less a reserve, because the gas depends on the route. Ethereum keeps twice the gas of a first quote (at least 200,000 gas) at the maximum price, Sui `gas_budget` or 0.05 SUI, Solana 0.01 SOL plus `priority_fee` (a swap opens temporary token accounts).
+- **Quote, then swap.** To swap exactly what was quoted, pass the quote's `from.amount` to `swap_tokens` (the app does). With `max` again the amount is worked out anew and can differ slightly, so `min_receive` needs a little room.
+- **Not in `sign_contract_transaction`.** It signs what it is given.
+- **Checked against live nodes** (dry runs of real accounts, nothing signed): Sui wallets with up to 224 coins, with and without an address balance; Solana with and without a priority fee; the fee contracts of Base, Optimism and Scroll; and swaps of all SUI (Cetus) and all SOL (Jupiter).
 
 ### Swaps (OpenOcean)
 
@@ -609,6 +624,12 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"simulate_t
 
 ```bash
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_asset","arguments":{"wallet_name":"Sui Demo","password":"demo-password-123","asset":"native","amount":"0.1","to":"0x0000000000000000000000000000000000000000000000000000000000000abc"}}}' | cargo run -q
+```
+
+Send all SUI; the wallet works out the amount (leave out `amount`; works the same for the other blockchains, and for `swap_tokens`):
+
+```bash
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_asset","arguments":{"wallet_name":"Sui Demo","password":"demo-password-123","asset":"native","max":true,"to":"0x0000000000000000000000000000000000000000000000000000000000000abc"}}}' | cargo run -q
 ```
 
 Cap the gas the transaction may spend with `gas_budget` (whole SUI; only the gas actually used is charged):

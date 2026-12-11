@@ -3,10 +3,13 @@
 use agent_saifu_core::blockchain::Blockchain;
 use agent_saifu_core::crypto::secret::zeroize_string;
 use agent_saifu_core::json::Value;
+use agent_saifu_core::service::max_native_warning;
 use dioxus::prelude::*;
 
 use crate::backend::Backend;
-use crate::fmt::{BETA_HINT, humanize_key, is_test_network, network_label, quantum_label};
+use crate::fmt::{
+    BETA_HINT, MAX_TEXT, humanize_key, is_max, is_test_network, network_label, quantum_label,
+};
 use crate::images::native_icon;
 use crate::state::AppState;
 
@@ -220,6 +223,69 @@ pub fn Field(
                 p { class: "sub hint", "{hint}" }
             }
         }
+    }
+}
+
+/// The input of an amount that can be "Max". Tapping it then clears it for typing a number.
+#[component]
+pub fn AmountInput(
+    value: Signal<String>,
+    label: String,
+    #[props(default)] id: String,
+    #[props(default)] class: String,
+) -> Element {
+    rsx! {
+        input {
+            id: "{id}",
+            class: "{class}",
+            aria_label: "{label}",
+            inputmode: "decimal",
+            value: "{value}",
+            placeholder: "0.00",
+            autocomplete: "off",
+            autocapitalize: "off",
+            spellcheck: "false",
+            onfocus: move |_| {
+                if is_max(&value.peek()) {
+                    value.set(String::new());
+                }
+            },
+            oninput: move |e| value.set(e.value()),
+        }
+    }
+}
+
+/// Picks the most the wallet can send or swap; the wallet works out the number.
+#[component]
+pub fn MaxButton(value: Signal<String>) -> Element {
+    let active = is_max(&value.read());
+    rsx! {
+        button {
+            class: if active { "max-btn active" } else { "max-btn" },
+            r#type: "button",
+            aria_label: "Use the maximum amount",
+            aria_pressed: "{active}",
+            onclick: move |_| value.set(MAX_TEXT.to_string()),
+            "MAX"
+        }
+    }
+}
+
+/// Says what the maximum of a coin means, and warns when it is the coin that pays for gas.
+#[component]
+pub fn MaxNotice(chain: Blockchain, symbol: String, native: bool) -> Element {
+    if !native {
+        return rsx! {};
+    }
+    let warning = max_native_warning(chain, &symbol);
+    let mut letters = warning.chars();
+    let first: String = letters
+        .next()
+        .into_iter()
+        .flat_map(char::to_uppercase)
+        .collect();
+    rsx! {
+        Notice { warn: true, "⚠  {first}{letters.as_str()}." }
     }
 }
 

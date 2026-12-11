@@ -2613,3 +2613,136 @@ fn passwords_and_secrets_never_appear_in_sui_output_or_errors() {
 mod network;
 mod post_quantum;
 mod wc;
+
+// ---- sending and swapping everything ------------------------------------------------------------
+
+fn is_gas_warning(v: &Value) -> bool {
+    field(v, &["warnings"])
+        .to_json()
+        .contains("enough SUI for gas")
+}
+
+/// A node whose dry run and execution deliver `arrives` MIST to the recipient.
+fn draining_node(coins: &[(u8, u64)], address_balance: u128, arrives: i128) -> SuiMock {
+    let changes = [change(&other_address(), SUI_COIN_TYPE, arrives)];
+    ["simulateTransaction", "executeTransaction"]
+        .into_iter()
+        .fold(SuiMock::new(), |mock, call| {
+            mock.data(call, &effects_data(call, "SUCCESS", None, &changes))
+        })
+        .extend(node(coins, address_balance))
+}
+
+#[test]
+fn sending_all_sui_hands_over_the_gas_coin_itself() {
+    use sui_sdk_types::Argument;
+    for address_balance in [0, 7_000_000_000] {
+        let arrives = 5_998_500_000 + address_balance as i128;
+        let f = build(
+            draining_node(
+                &[(1, 5_000_000_000), (2, 1_000_000_000)],
+                address_balance,
+                arrives,
+            ),
+            |s| s,
+        );
+        import(&f);
+        let expected = crate::sui::coins::format_amount(arrives as u128, 9);
+        let params = transfer_params("max");
+        let dry = f
+            .service
+            .sui_simulate_transaction("w", PW, &params)
+            .unwrap();
+        assert_eq!(text(&dry, &["amount"]), expected);
+        assert!(is_gas_warning(&dry));
+        let out = f
+            .service
+            .sui_send_asset("w", PW, "native", &other_address(), "max")
+            .unwrap();
+        assert_eq!(text(&out, &["amount"]), expected);
+        assert_eq!(field(&out, &["max"]), &Value::Bool(true));
+        assert!(is_gas_warning(&out));
+        let (sent, signature) = submitted(&f);
+        assert_signed_by_wallet(&sent, &signature);
+        assert_eq!(sent.gas_payment.objects.len(), 2, "every coin is used");
+        let commands = commands(&sent);
+        let Some(Command::TransferObjects(t)) = commands.last() else {
+            panic!("no transfer in {commands:?}");
+        };
+        assert_eq!(t.objects, [Argument::Gas]);
+        // The address balance is first moved into the gas coin.
+        let merged = commands.iter().any(|c| matches!(c, Command::MergeCoins(_)));
+        assert_eq!(merged, address_balance > 0);
+    }
+}
+
+#[test]
+fn all_sui_held_as_an_address_balance_is_sent_except_the_gas_budget() {
+    let f = build(draining_node(&[], 2_000_000_000, 1_990_000_000), |s| s);
+    import(&f);
+    f.service
+        .sui_send_asset("w", PW, "native", &other_address(), "max")
+        .unwrap();
+    let (sent, _) = submitted(&f);
+    let TransactionKind::ProgrammableTransaction(ptb) = &sent.kind else {
+        panic!()
+    };
+    let taken: Vec<u64> = ptb
+        .inputs
+        .iter()
+        .filter_map(|i| match i {
+            Input::FundsWithdrawal(w) => w.amount(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(taken, [2_000_000_000 - sent.gas_payment.budget]);
+}
+
+#[test]
+fn sending_all_of_a_token_needs_no_gas_warning() {
+    let f = funded();
+    let out = f
+        .service
+        .sui_send_asset("w", PW, USDC, &other_address(), "max")
+        .unwrap();
+    assert_eq!(text(&out, &["amount"]), "5");
+    assert!(field(&out, &["warnings"]).as_array().unwrap().is_empty());
+}
+
+#[test]
+fn there_must_be_something_to_send() {
+    let f = build(node(&[], 0), |s| s);
+    import(&f);
+    let send = |to: &str| {
+        f.service
+            .sui_send_asset("w", PW, "native", to, "max")
+            .unwrap_err()
+    };
+    assert!(send(&other_address()).contains("holds no SUI"));
+    assert!(send(&wallet_address()).contains("own address"));
+}
+
+#[test]
+fn swapping_all_sui_keeps_a_gas_reserve() {
+    let f = swap_service(
+        SuiMock::new()
+            .data(
+                &format!("\"t\":\"0x2::coin::Coin<{SUI_COIN_TYPE}>\""),
+                &coins_data(&[(1, 1_050_000_000)]),
+            )
+            .extend(swap_node(955_000)),
+        None,
+    );
+    let p = SwapParams {
+        amount: "max".to_string(),
+        ..swap_params()
+    };
+    for out in [
+        f.service.sui_swap_quote("w", PW, &p).unwrap(),
+        f.service.sui_swap_tokens("w", PW, &p).unwrap(),
+    ] {
+        assert_eq!(text(&out, &["from", "amount"]), "1");
+        assert_eq!(text(&out, &["amount"]), "1");
+        assert!(is_gas_warning(&out));
+    }
+}

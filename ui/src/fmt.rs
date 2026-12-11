@@ -227,6 +227,19 @@ pub fn looks_like_amount(text: &str) -> bool {
     t.bytes().any(|b| (b'1'..=b'9').contains(&b))
 }
 
+/// What an amount field shows after its MAX button was pressed. The wallet works out the number,
+/// because it depends on the network fee.
+pub const MAX_TEXT: &str = "Max";
+
+pub fn is_max(amount: &str) -> bool {
+    amount.trim() == MAX_TEXT
+}
+
+/// An amount the wallet can be asked to send or swap.
+pub fn is_amount_or_max(text: &str) -> bool {
+    is_max(text) || looks_like_amount(text)
+}
+
 /// Basic length rule shared with the wallet (it enforces the real one).
 pub fn password_ok(password: &str) -> bool {
     password.chars().count() >= 8
@@ -381,6 +394,14 @@ mod tests {
             assert_eq!(reduce_by_bps(bad, 50), None, "{bad}");
         }
         assert_eq!(reduce_by_bps("1", 10_001), None);
+    }
+
+    #[test]
+    fn max_is_an_amount_until_it_is_edited() {
+        assert!(is_amount_or_max(MAX_TEXT) && is_amount_or_max("1.5"));
+        for other in ["Ma", "Max1", "max", "", "0"] {
+            assert!(!is_amount_or_max(other), "{other}");
+        }
     }
 
     #[test]

@@ -12,7 +12,13 @@ use crate::sui::coins::{self, SUI_COIN_TYPE};
 use crate::sui::tx::{self, Holdings};
 use sui_sdk_types::Address as SuiAddress;
 
+/// SUI kept for gas when a wallet swaps all of its SUI and no `gas_budget` says how much. A Cetus
+/// swap with several pools costs up to about 0.02 SUI.
+const MAX_SWAP_GAS_RESERVE: u64 = 50_000_000;
+
 struct SwapPlan {
+    /// Whether as much as possible is sold.
+    max: bool,
     from_type: String,
     to_type: String,
     from_symbol: String,
@@ -74,8 +80,12 @@ impl WalletService {
             .map(tx::parse_gas_budget)
             .transpose()?;
         let (to_symbol, to_decimals) = Self::sui_required_decimals(s, &to_type)?;
-        let amount =
-            coins::parse_amount(&p.amount, from_decimals).map_err(|e| format!("'amount': {e}"))?;
+        let max = is_max(&p.amount);
+        let exact = match max {
+            true => 0,
+            false => coins::parse_amount(&p.amount, from_decimals)
+                .map_err(|e| format!("'amount': {e}"))?,
+        };
         let recipient = match &p.to_address {
             Some(a) => {
                 let addr = coins::parse_address(a).map_err(|e| format!("'to_address': {e}"))?;
@@ -96,11 +106,25 @@ impl WalletService {
             ),
             None => None,
         };
-        let sui = Self::sui_holdings(s, SUI_COIN_TYPE)?;
-        let spend = if coins::is_sui(&from_type) {
+        let mut sui = Self::sui_holdings(s, SUI_COIN_TYPE)?;
+        let mut spend = if coins::is_sui(&from_type) {
             sui.clone()
         } else {
             Self::sui_holdings(s, &from_type)?
+        };
+        let amount = if !max {
+            exact
+        } else if spend.total() == 0 {
+            return Err(format!("the wallet holds no {from_symbol}"));
+        } else {
+            spend.keep_movable(&from_type);
+            if coins::is_sui(&from_type) {
+                sui = spend.clone();
+                tx::max_sui_amount(&sui, gas_budget.unwrap_or(MAX_SWAP_GAS_RESERVE))?
+            } else {
+                u64::try_from(spend.total())
+                    .map_err(|_| "the balance is too large to swap at once")?
+            }
         };
         let route = cetus::fetch_route(&*self.http, &self.cetus, &from_type, &to_type, amount)?;
         cetus::check_route_shape(&route, &from_type, &to_type, amount)?;
@@ -124,6 +148,7 @@ impl WalletService {
             ));
         }
         Ok(SwapPlan {
+            max,
             from_type,
             to_type,
             from_symbol,
@@ -194,7 +219,7 @@ impl WalletService {
             s,
             &plan.sui,
             &plan.from_type,
-            plan.amount,
+            tx::Take::Exact(plan.amount),
             &plan.spend,
             plan.gas_budget,
             &body,
@@ -334,7 +359,16 @@ impl WalletService {
         if !warnings.is_empty() {
             pairs.push(("warnings", Value::Array(warnings)));
         }
-        Value::object(pairs)
+        let report = Value::object(pairs);
+        if !plan.max {
+            return report;
+        }
+        let warnings = match coins::is_sui(&plan.from_type) {
+            true => vec![max_native_warning(Blockchain::Sui, "SUI")],
+            false => vec![],
+        };
+        let amount = coins::format_amount(u128::from(plan.amount), plan.from_decimals);
+        with_max(report, &plan.from_symbol, amount, warnings)
     }
 
     /// Previews a swap on Sui. Nothing is signed or sent.

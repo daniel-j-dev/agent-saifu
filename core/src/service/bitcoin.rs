@@ -60,6 +60,8 @@ struct Prepared {
     /// The confirmation target the fee came from; `None` for an explicit fee rate.
     target: Option<u32>,
     unconfirmed_own: usize,
+    /// Set when everything is sent: incoming payments that cannot be spent yet.
+    sweep: Option<u64>,
 }
 
 enum PrepareError {
@@ -489,11 +491,18 @@ impl WalletService {
                     .to_string(),
             ));
         }
-        let sats = units::parse_btc(amount)?;
+        let sats = match is_max(amount) {
+            true => None,
+            false => Some(units::parse_btc(amount)?),
+        };
         let (rate, target, explicit) = self.btc_fee_rate(s, fee)?;
         let tip = s.api.tip_height()?;
         let spendable = self.btc_spendable(s)?;
-        let plan = match builder::plan_transfer(&spendable.coins, &recipient, sats, rate) {
+        let planned = match sats {
+            Some(sats) => builder::plan_transfer(&spendable.coins, &recipient, sats, rate),
+            None => builder::plan_sweep(&spendable.coins, &recipient, rate),
+        };
+        let plan = match planned {
             Ok(plan) => plan,
             Err(PlanError::InsufficientFunds { usable, needed }) if spendable.untrusted > 0 => {
                 return Err(PrepareError::Refused(format!(
@@ -519,12 +528,22 @@ impl WalletService {
             tip,
             target,
             unconfirmed_own: spendable.unconfirmed_own,
+            sweep: sats.is_none().then_some(spendable.untrusted),
         })
     }
 
     fn btc_warnings(prepared: &Prepared) -> Vec<String> {
         let plan = &prepared.plan;
         let mut warnings = vec![];
+        if let Some(waiting) = prepared.sweep {
+            warnings.push(max_native_warning(Blockchain::Bitcoin, "BTC"));
+            if waiting > 0 {
+                warnings.push(format!(
+                    "{} BTC of incoming payments are still unconfirmed and are not included",
+                    format_btc(waiting)
+                ));
+            }
+        }
         let percent = percent_of(plan.fee, plan.amount);
         if percent >= FEE_WARNING_PERCENT {
             warnings.push(format!("the network fee is {percent}% of the amount sent"));
@@ -579,6 +598,9 @@ impl WalletService {
         ];
         if let Some(target) = prepared.target {
             pairs.push(("confirmation_target_blocks", num(u64::from(target))));
+        }
+        if prepared.sweep.is_some() {
+            pairs.push(("max", Value::Bool(true)));
         }
         pairs
     }

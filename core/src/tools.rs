@@ -6,7 +6,7 @@ use crate::eth::explorer::{DEFAULT_LIMIT, HistoryKind};
 use crate::eth::networks::Network;
 use crate::json::Value;
 use crate::metadata;
-use crate::service::{BitcoinFee, IntentParams, SwapParams, WalletService};
+use crate::service::{BitcoinFee, IntentParams, MAX_AMOUNT, SwapParams, WalletService};
 use crate::sui::objects::DEFAULT_OBJECTS;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -245,6 +245,34 @@ fn reject_chain_id_for(a: &Args, chain: Blockchain) -> Result<(), String> {
     Ok(())
 }
 
+/// Instead of `amount`. `what` says what happens to the coins ("send", "swap").
+fn max_flag(what: &str) -> Param {
+    let description = match what {
+        "swap" => {
+            "true: sell as much of from_token as possible instead of giving amount. The wallet works out the amount, keeping a small reserve for gas when the network's own coin (ETH, SUI, SOL) is sold; never calculate it yourself. The answer says the amount. When selling the network's own coin, first tell the user that the wallet will not have enough left for gas afterwards, and move any other tokens before it."
+        }
+        _ => {
+            "true: send as much of the asset as possible instead of giving amount. The wallet works out the amount and deducts the network fee when the asset is the network's own coin (ETH, SUI, SOL, BTC); never calculate it yourself. The answer says the amount. When sending the network's own coin, first tell the user that the wallet will not have enough left for gas afterwards, and move any other tokens before it."
+        }
+    };
+    opt("max", Kind::Boolean, description)
+}
+
+/// The `amount` argument, or the word for "as much as possible" when `max` is set.
+fn amount_or_max<'a>(a: &'a Args) -> Result<Option<&'a str>, String> {
+    match (a.opt_str("amount")?, a.bool_or("max", false)?) {
+        (Some(_), true) => Err("give either 'amount' or max=true, not both".to_string()),
+        (None, true) => Ok(Some(MAX_AMOUNT)),
+        (amount, false) => Ok(amount),
+    }
+}
+
+fn required_amount<'a>(a: &'a Args) -> Result<&'a str, String> {
+    amount_or_max(a)?.ok_or_else(|| {
+        "missing required argument 'amount' (or set max=true for as much as possible)".to_string()
+    })
+}
+
 fn intent_params() -> Vec<Param> {
     vec![
         opt(
@@ -270,7 +298,7 @@ fn intent_params() -> Vec<Param> {
         opt(
             "amount",
             Kind::Text,
-            "Amount of asset to transfer in whole units, e.g. \"1.5\". Required with asset.",
+            "Amount of asset to transfer in whole units, e.g. \"1.5\". Required with asset, unless the tool has max and it is true.",
         ),
         opt(
             "transaction_bytes",
@@ -319,7 +347,7 @@ fn intent_from(a: &Args) -> Result<IntentParams, String> {
         value: a.opt_str("value")?.map(str::to_string),
         data: a.opt_str("data")?.map(str::to_string),
         asset: a.opt_str("asset")?.map(str::to_string),
-        amount: a.opt_str("amount")?.map(str::to_string),
+        amount: amount_or_max(a)?.map(str::to_string),
         transaction_bytes: a.opt_str("transaction_bytes")?.map(str::to_string),
         priority_fee: a.opt_str("priority_fee")?.map(str::to_string),
         gas_budget: a.opt_str("gas_budget")?.map(str::to_string),
@@ -333,7 +361,7 @@ fn swap_params(a: &Args, with_min_receive: bool) -> Result<SwapParams, String> {
         from_token: a.str("from_token")?.to_string(),
         to_chain_id: a.opt_u64("to_chain_id")?.unwrap_or(0),
         to_token: a.str("to_token")?.to_string(),
-        amount: a.str("amount")?.to_string(),
+        amount: required_amount(a)?.to_string(),
         slippage_bps: a.opt_u64("slippage_bps")?,
         to_address: a.opt_str("to_address")?.map(str::to_string),
         min_receive: if with_min_receive {
@@ -371,11 +399,12 @@ fn swap_inputs(with_min_receive: bool) -> Vec<Param> {
             Kind::Text,
             "The token to receive: \"native\", an ERC-20 contract address (Ethereum), a coin type (Sui) or a token mint address (Solana).",
         ),
-        req(
+        opt(
             "amount",
             Kind::Text,
-            "Amount of from_token to sell, in whole units, e.g. \"25.5\".",
+            "Amount of from_token to sell, in whole units, e.g. \"25.5\". Required unless max is true.",
         ),
+        max_flag("swap"),
         opt(
             "slippage_bps",
             Kind::Integer,
@@ -637,7 +666,7 @@ fn definitions() -> Vec<Tool> {
         },
         Tool {
             name: "send_asset",
-            description: "Send the native coin or a token (an ERC-20 on Ethereum; SUI or any coin type on Sui; SOL or any SPL / Token-2022 token on Solana; BTC on Bitcoin) to another address and broadcast the transaction. Irreversible. Use simulate_transaction first when unsure. Sui and Solana transfers are dry-run before they are signed. Bitcoin: the wallet chooses the coins, pays the change back to its own address, signs a replaceable (BIP 125) native SegWit transaction and checks it against Bitcoin Core's limits (dust, maximum fee) before broadcasting. Returns the transaction hash (Ethereum), digest (Sui), signature (Solana) or transaction id (Bitcoin).",
+            description: "Send the native coin or a token (an ERC-20 on Ethereum; SUI or any coin type on Sui; SOL or any SPL / Token-2022 token on Solana; BTC on Bitcoin) to another address and broadcast the transaction. Irreversible. To send everything (\"all my SUI\", \"the entire balance\") set max=true and leave out amount; the wallet deducts the fee. Use simulate_transaction first when unsure. Sui and Solana transfers are dry-run before they are signed. Bitcoin: the wallet chooses the coins, pays the change back to its own address, signs a replaceable (BIP 125) native SegWit transaction and checks it against Bitcoin Core's limits (dust, maximum fee) before broadcasting. Returns the transaction hash (Ethereum), digest (Sui), signature (Solana) or transaction id (Bitcoin).",
             params: with_network_fee_params(with_fee_params(vec![
                 wallet(),
                 password(),
@@ -653,11 +682,12 @@ fn definitions() -> Vec<Tool> {
                     Kind::Text,
                     "Recipient address (Sui: 0x plus 64 hex characters, written out in full; Solana: base58 wallet address. Sending a Solana token opens the recipient's token account if they have none, paid by this wallet; Bitcoin: an address of the wallet's own network: bc1q... / bc1p... / 1... / 3...; testnet and signet use tb1... / m... / n... / 2...).",
                 ),
-                req(
+                opt(
                     "amount",
                     Kind::Text,
-                    "Amount in whole units, e.g. \"0.25\" (Bitcoin: in BTC, at most 8 decimals).",
+                    "Amount in whole units, e.g. \"0.25\" (Bitcoin: in BTC, at most 8 decimals). Required unless max is true.",
                 ),
+                max_flag("send"),
                 opt(
                     "gas_limit",
                     Kind::Integer,
@@ -679,7 +709,7 @@ fn definitions() -> Vec<Tool> {
                             chain.display_name()
                         ));
                     }
-                    let (asset, to, amount) = (a.str("asset")?, a.str("to")?, a.str("amount")?);
+                    let (asset, to, amount) = (a.str("asset")?, a.str("to")?, required_amount(a)?);
                     return match chain {
                         Blockchain::Solana => s.solana_send_asset_with_priority(
                             name,
@@ -708,7 +738,7 @@ fn definitions() -> Vec<Tool> {
                     eth_chain_id(a)?,
                     a.str("asset")?,
                     a.str("to")?,
-                    a.str("amount")?,
+                    required_amount(a)?,
                     a.opt_u64("gas_limit")?,
                 )
             },
@@ -805,6 +835,7 @@ fn definitions() -> Vec<Tool> {
             params: {
                 let mut p = vec![wallet(), password(), chain_id_for_eth(), call_network()];
                 p.extend(intent_params());
+                p.push(max_flag("send"));
                 p.extend(fee_params());
                 p.extend(network_fee_params());
                 p
@@ -837,6 +868,7 @@ fn definitions() -> Vec<Tool> {
             params: {
                 let mut p = vec![wallet(), password(), chain_id_for_eth(), call_network()];
                 p.extend(intent_params());
+                p.push(max_flag("send"));
                 p.extend(fee_params());
                 p.extend(network_fee_params());
                 p
@@ -1039,7 +1071,7 @@ fn definitions() -> Vec<Tool> {
         },
         Tool {
             name: "swap_tokens",
-            description: "Swap one token for another on one chain and broadcast it. Irreversible. Call get_swap_quote first and pass its minimum_amount as min_receive. Ethereum: through OpenOcean; if the sold token needs an approval, exactly the sold amount is approved first (and confirmed) before the swap is sent; cross-chain swaps are not supported. Sui (mainnet): through the Cetus aggregator in one transaction whose contract aborts it on-chain if the result would be below the minimum; it is dry-run before signing. Solana (mainnet): through Jupiter; the transaction is signed only after a simulation shows the wallet spends no more than requested, receives at least the quoted minimum and loses nothing else. Returns the transaction hash/digest/signature.",
+            description: "Swap one token for another on one chain and broadcast it. Irreversible. Call get_swap_quote first and pass its minimum_amount as min_receive. To swap everything, call get_swap_quote with max=true and then swap_tokens with the from.amount it returned (or with max=true again, which may sell a slightly different amount, so set min_receive a little lower). Ethereum: through OpenOcean; if the sold token needs an approval, exactly the sold amount is approved first (and confirmed) before the swap is sent; cross-chain swaps are not supported. Sui (mainnet): through the Cetus aggregator in one transaction whose contract aborts it on-chain if the result would be below the minimum; it is dry-run before signing. Solana (mainnet): through Jupiter; the transaction is signed only after a simulation shows the wallet spends no more than requested, receives at least the quoted minimum and loses nothing else. Returns the transaction hash/digest/signature.",
             params: swap_inputs(true),
             handler: |s, a| {
                 let (name, pw) = (a.str("wallet_name")?, a.str("password")?);
@@ -1989,18 +2021,45 @@ mod tests {
     }
 
     #[test]
+    fn an_amount_is_either_given_or_the_maximum() {
+        let args = |text: &str| json::parse(text).unwrap();
+        let of = |v: &Value| required_amount(&Args(v)).map(str::to_string);
+        assert_eq!(of(&args(r#"{"amount":"1.5"}"#)).unwrap(), "1.5");
+        assert_eq!(of(&args(r#"{"amount":"2","max":false}"#)).unwrap(), "2");
+        assert_eq!(of(&args(r#"{"max":true}"#)).unwrap(), MAX_AMOUNT);
+        assert!(
+            of(&args(r#"{"amount":"1","max":true}"#))
+                .unwrap_err()
+                .contains("not both")
+        );
+        assert!(
+            of(&args(r#"{"max":false}"#))
+                .unwrap_err()
+                .contains("max=true")
+        );
+        assert!(of(&args("{}")).unwrap_err().contains("'amount'"));
+        let (_f, tb) = toolbox_fixture();
+        for tool in &tb.tools {
+            let takes = tool.params.iter().any(|p| p.name == "max");
+            let expected = matches!(
+                tool.name,
+                "send_asset"
+                    | "swap_tokens"
+                    | "get_swap_quote"
+                    | "simulate_transaction"
+                    | "estimate_gas_fee"
+            );
+            assert_eq!(takes, expected, "{}", tool.name);
+        }
+    }
+
+    #[test]
     fn swap_tools_expose_the_requested_parameters() {
         let (_f, tb) = toolbox_fixture();
         let find = |name: &str| tb.tools.iter().find(|t| t.name == name).unwrap();
         for name in ["get_swap_quote", "swap_tokens"] {
             let tool = find(name);
-            for required in [
-                "wallet_name",
-                "password",
-                "from_token",
-                "to_token",
-                "amount",
-            ] {
+            for required in ["wallet_name", "password", "from_token", "to_token"] {
                 assert!(
                     tool.params.iter().any(|p| p.name == required && p.required),
                     "{name} must require {required}"
@@ -2013,7 +2072,7 @@ mod tests {
                     "{name} {chain}"
                 );
             }
-            for optional in ["slippage_bps", "to_address"] {
+            for optional in ["amount", "max", "slippage_bps", "to_address"] {
                 assert!(
                     tool.params
                         .iter()

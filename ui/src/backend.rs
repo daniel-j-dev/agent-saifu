@@ -455,6 +455,14 @@ impl Args {
         }
     }
 
+    /// The amount typed, or the `max` flag after the MAX button was pressed.
+    pub fn amount(self, typed: &str) -> Args {
+        match crate::fmt::is_max(typed) {
+            true => self.flag("max", true),
+            false => self.text("amount", typed.trim()),
+        }
+    }
+
     pub fn flag(mut self, key: &str, value: bool) -> Args {
         self.0.push((key.to_string(), Value::Bool(value)));
         self

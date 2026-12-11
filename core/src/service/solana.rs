@@ -139,6 +139,26 @@ pub(super) struct TransferPlan {
     /// Lamports the transfer itself moves out of the wallet (SOL sends and account deposits).
     pub lamports_needed: u64,
     pub creates_token_account: bool,
+    /// The wallet's whole SOL balance less the fee goes to the recipient. The amount is settled
+    /// once the fee is known; until then `raw_amount` is zero.
+    pub all_sol: bool,
+    /// Set when everything is sent.
+    pub max: Option<Vec<String>>,
+}
+
+impl TransferPlan {
+    /// Adds what was sent, and the warnings, to the report of a transfer of everything.
+    fn report(&self, report: Value) -> Value {
+        match &self.max {
+            Some(warnings) => with_max(
+                report,
+                &self.symbol,
+                tokens::format_amount(u128::from(self.raw_amount), self.decimals),
+                warnings.clone(),
+            ),
+            None => report,
+        }
+    }
 }
 
 impl WalletService {
@@ -532,7 +552,22 @@ impl WalletService {
         if recipient == s.owner {
             return Err("'to' is this wallet's own address; there is nothing to send".to_string());
         }
+        let everything = is_max(amount);
         if asset.trim().eq_ignore_ascii_case("native") || asset.trim().eq_ignore_ascii_case("sol") {
+            if everything {
+                return Ok(TransferPlan {
+                    body: vec![],
+                    symbol: "SOL".to_string(),
+                    asset: Value::str("native"),
+                    raw_amount: 0,
+                    decimals: tx::SOL_DECIMALS,
+                    recipient,
+                    lamports_needed: 0,
+                    creates_token_account: false,
+                    all_sol: true,
+                    max: Some(vec![max_native_warning(Blockchain::Solana, "SOL")]),
+                });
+            }
             let lamports = tokens::parse_amount(amount, tx::SOL_DECIMALS)
                 .map_err(|e| format!("'amount': {e}"))?;
             return Ok(TransferPlan {
@@ -544,18 +579,45 @@ impl WalletService {
                 recipient,
                 lamports_needed: lamports,
                 creates_token_account: false,
+                all_sol: false,
+                max: None,
             });
         }
         let mint = saddr::parse(asset).map_err(|e| {
             format!("'asset': use \"native\" for SOL or a token mint address ({e})")
         })?;
         let (decimals, program) = Self::solana_mint_info(s, &mint)?;
-        let raw = tokens::parse_amount(amount, u32::from(decimals))
-            .map_err(|e| format!("'amount': {e}"))?;
+        let exact = match everything {
+            true => None,
+            false => Some(
+                tokens::parse_amount(amount, u32::from(decimals))
+                    .map_err(|e| format!("'amount': {e}"))?,
+            ),
+        };
         let symbol = tokens::token_label(&mint);
         let held = s.rpc.token_accounts_for_mint(&s.owner, &mint)?;
         let held: Vec<_> = held.into_iter().filter(|t| t.program == program).collect();
         let total: u128 = held.iter().map(|t| u128::from(t.amount)).sum();
+        let raw = match exact {
+            Some(raw) => raw,
+            // A transfer takes from one token account, so the fullest one is emptied.
+            None => held
+                .iter()
+                .map(|t| t.amount)
+                .max()
+                .filter(|most| *most > 0)
+                .ok_or_else(|| format!("the wallet holds no {symbol}"))?,
+        };
+        let max = everything.then(|| {
+            let rest = total - u128::from(raw);
+            if rest == 0 {
+                return vec![];
+            }
+            vec![format!(
+                "the wallet's {symbol} is split over several token accounts; {} {symbol} stays in the others, so send the maximum again afterwards",
+                tokens::format_amount(rest, u32::from(decimals))
+            )]
+        });
         let source = held
             .iter()
             .filter(|t| t.amount >= raw)
@@ -613,6 +675,8 @@ impl WalletService {
                 0
             },
             creates_token_account: creates,
+            all_sol: false,
+            max,
         })
     }
 
@@ -621,18 +685,30 @@ impl WalletService {
     /// otherwise one in line with what the cluster has recently paid. The final transaction is
     /// simulated again so its effects include the priority fee. Nothing is signed. With
     /// `strict` false a wallet that cannot afford it still gets the fee estimate, with the
-    /// shortfall reported as the dry run's error instead of failing the call.
+    /// shortfall reported as the dry run's error instead of failing the call. A plan that sends all
+    /// SOL gets its amount here: exactly the balance less the fee, because a wallet account may
+    /// end with nothing, but not with less than the rent-exempt minimum.
     pub(super) fn solana_prepare(
         s: &Session<'_>,
-        body: Vec<Instruction>,
-        lamports_needed: u64,
+        plan: &mut TransferPlan,
         priority_fee: Option<u64>,
         strict: bool,
     ) -> Result<Prepared, String> {
         let (blockhash, _) = s.rpc.latest_blockhash()?;
-        let draft = Transaction::unsigned(tx::compile_legacy(&s.owner, &body, blockhash)?);
         let balance = s.rpc.balance(&s.owner)?;
+        let (recipient, all_sol) = (plan.recipient, plan.all_sol);
+        let settle = |plan: &mut TransferPlan, fee: u64| {
+            if all_sol {
+                plan.raw_amount = balance.saturating_sub(fee);
+                plan.lamports_needed = plan.raw_amount.max(1);
+                plan.body = vec![tx::system_transfer(&s.owner, &recipient, plan.raw_amount)];
+            }
+        };
+        settle(plan, tx::BASE_FEE_PER_SIGNATURE);
+        let draft = Transaction::unsigned(tx::compile_legacy(&s.owner, &plan.body, blockhash)?);
         let base_fee = tx::fee_estimate(&draft.message, &draft.message.account_keys);
+        // When everything is sent, the priority fee comes out of the amount.
+        let lamports_needed = if all_sol { 1 } else { plan.lamports_needed };
         let needed = lamports_needed
             .saturating_add(base_fee)
             .saturating_add(priority_fee.unwrap_or(0));
@@ -666,13 +742,28 @@ impl WalletService {
                 .unwrap_or(tx::DEFAULT_UNITS_PER_INSTRUCTION),
         );
         let price = priority_price(priority_fee, limit, || s.rpc.recent_priority_fee());
-        let mut instructions = vec![tx::set_compute_unit_limit(limit)];
+        let mut budget = vec![tx::set_compute_unit_limit(limit)];
         if price > 0 {
-            instructions.push(tx::set_compute_unit_price(price));
+            budget.push(tx::set_compute_unit_price(price));
         }
-        instructions.extend(body);
-        let message = tx::compile_legacy(&s.owner, &instructions, blockhash)?;
+        let compile = |plan: &TransferPlan| {
+            let instructions = [budget.clone(), plan.body.clone()].concat();
+            tx::compile_legacy(&s.owner, &instructions, blockhash)
+        };
+        let mut message = compile(plan)?;
+        // The fee does not depend on the amount.
         let fee_lamports = tx::fee_estimate(&message, &message.account_keys);
+        if all_sol {
+            settle(plan, fee_lamports);
+            if plan.raw_amount == 0 {
+                return Err(format!(
+                    "the wallet's {} SOL only covers the network fee of {} SOL, so there is nothing left to send",
+                    tokens::format_sol(balance),
+                    tokens::format_sol(fee_lamports)
+                ));
+            }
+            message = compile(plan)?;
+        }
         let transaction = Transaction::unsigned(message);
         let effects = effects::simulate_effects(&s.rpc, &transaction, &s.owner)?;
         if strict && let Some(error) = &effects.error {
@@ -813,14 +904,8 @@ impl WalletService {
         let priority_fee = parse_priority_option(priority_fee)?;
         let (record, vault) = self.unlock_solana(name, password)?;
         let s = self.solana_session(&vault)?;
-        let plan = Self::solana_plan_transfer(&s, asset, to, amount)?;
-        let mut prepared = Self::solana_prepare(
-            &s,
-            plan.body.clone(),
-            plan.lamports_needed,
-            priority_fee,
-            true,
-        )?;
+        let mut plan = Self::solana_plan_transfer(&s, asset, to, amount)?;
+        let mut prepared = Self::solana_prepare(&s, &mut plan, priority_fee, true)?;
         let submitted = self.solana_submit(&s, &vault, &mut prepared.transaction)?;
         let mut pairs = vec![
             ("wallet", Value::String(record.name)),
@@ -854,7 +939,7 @@ impl WalletService {
                 )),
             ));
         }
-        Ok(merge(Self::solana_submission_report(&s, &submitted), pairs))
+        Ok(plan.report(merge(Self::solana_submission_report(&s, &submitted), pairs)))
     }
 
     // ---- signing arbitrary transactions and messages ------------------------------------------------
@@ -1076,7 +1161,7 @@ impl WalletService {
         &self,
         s: &Session<'_>,
         params: &IntentParams,
-    ) -> Result<(Prepared, Option<Value>), String> {
+    ) -> Result<(Prepared, Option<Value>, Option<TransferPlan>), String> {
         if params.value.is_some() || params.data.is_some() {
             return Err("'value' and 'data' are Ethereum parameters; for Solana give asset + amount + to, or transaction_bytes".to_string());
         }
@@ -1108,6 +1193,7 @@ impl WalletService {
                     fee_lamports: fee,
                 },
                 Some(Value::object(pairs)),
+                None,
             ));
         }
         let to = params.to.as_deref().ok_or("'to' is required")?;
@@ -1120,10 +1206,9 @@ impl WalletService {
             .as_deref()
             .ok_or("'amount' is required together with 'asset'")?;
         let priority_fee = parse_priority_option(params.priority_fee.as_deref())?;
-        let plan = Self::solana_plan_transfer(s, asset, to, amount)?;
-        let prepared =
-            Self::solana_prepare(s, plan.body, plan.lamports_needed, priority_fee, false)?;
-        Ok((prepared, None))
+        let mut plan = Self::solana_plan_transfer(s, asset, to, amount)?;
+        let prepared = Self::solana_prepare(s, &mut plan, priority_fee, false)?;
+        Ok((prepared, None, Some(plan)))
     }
 
     pub fn solana_estimate_gas(
@@ -1134,7 +1219,7 @@ impl WalletService {
     ) -> Result<Value, String> {
         let (record, vault) = self.unlock_solana(name, password)?;
         let s = self.solana_session(&vault)?;
-        let (prepared, description) = self.solana_dry_run(&s, params)?;
+        let (prepared, description, plan) = self.solana_dry_run(&s, params)?;
         let usd = if s.network.is_mainnet() {
             valuation::sol_price_usd(&*self.http).map(|p| {
                 valuation::value_usd(u128::from(prepared.fee_lamports), tx::SOL_DECIMALS, p)
@@ -1179,7 +1264,11 @@ impl WalletService {
         if let Some(error) = &prepared.effects.error {
             pairs.push(("error", Value::str(error)));
         }
-        Ok(Value::object(pairs))
+        let report = Value::object(pairs);
+        Ok(match plan {
+            Some(p) => p.report(report),
+            None => report,
+        })
     }
 
     pub fn solana_simulate_transaction(
@@ -1190,7 +1279,7 @@ impl WalletService {
     ) -> Result<Value, String> {
         let (record, vault) = self.unlock_solana(name, password)?;
         let s = self.solana_session(&vault)?;
-        let (prepared, description) = self.solana_dry_run(&s, params)?;
+        let (prepared, description, plan) = self.solana_dry_run(&s, params)?;
         let mut pairs = vec![
             ("wallet", Value::String(record.name)),
             ("network", Value::str(s.network.id())),
@@ -1214,7 +1303,11 @@ impl WalletService {
         if let Some(d) = description {
             pairs.push(("decoded", d));
         }
-        Ok(Value::object(pairs))
+        let report = Value::object(pairs);
+        Ok(match plan {
+            Some(p) => p.report(report),
+            None => report,
+        })
     }
 
     // ---- looking things up ------------------------------------------------------------------------

@@ -6,8 +6,8 @@ use dioxus::prelude::*;
 
 use crate::backend::{Args, UNLOCK};
 use crate::fmt::{
-    MIN_RECEIVE_BUFFER_BPS, can_switch_network, chain_symbol, looks_like_amount, parse_chain_id,
-    parse_slippage_bps, reduce_by_bps, short_address, trim_amount,
+    MIN_RECEIVE_BUFFER_BPS, can_switch_network, chain_symbol, is_amount_or_max, is_max,
+    parse_chain_id, parse_slippage_bps, reduce_by_bps, short_address, trim_amount,
 };
 use crate::images::TokenIcon;
 use crate::model::{Asset, parse_balances, strings, text};
@@ -88,6 +88,7 @@ pub fn SendSheet(initial: Option<String>) -> Element {
         .as_ref()
         .map(|c| c.token.clone())
         .unwrap_or_else(|| "native".to_string());
+    let native = matches!(selected_asset.as_str(), "" | "native");
     // Ethereum tokens live on a network: the picked one, else the one typed under Advanced.
     let selected_chain = if chain == Blockchain::Ethereum {
         choice
@@ -172,7 +173,7 @@ pub fn SendSheet(initial: Option<String>) -> Element {
                 .opt("network", if for_send { &network } else { &shown_network })
                 .text("to", to.read().trim())
                 .text("asset", asset_value)
-                .text("amount", amount.read().trim());
+                .amount(&amount.read());
             let (a, b) = (fee_a.read().clone(), fee_b.read().clone());
             match chain {
                 // A gas limit only matters when signing; the simulation estimates its own.
@@ -221,7 +222,7 @@ pub fn SendSheet(initial: Option<String>) -> Element {
             if to.read().trim().is_empty() {
                 return state.toast("Enter a recipient address.");
             }
-            if !looks_like_amount(&amount.read()) {
+            if !is_amount_or_max(&amount.read()) {
                 return state.toast("Enter an amount greater than zero.");
             }
             if chain == Blockchain::Ethereum && effective_chain.is_none() {
@@ -244,19 +245,25 @@ pub fn SendSheet(initial: Option<String>) -> Element {
     let confirm = {
         let symbol = symbol.clone();
         move |_| {
-            let (symbol, amount_text) = (symbol.clone(), amount.read().trim().to_string());
-            run_tool(send, "send_asset", build_args(true).build(), move |_| {
-                state.log(
-                    ActivityKind::Sent,
-                    &format!("Sent {symbol}"),
-                    &format!("− {amount_text} {symbol}"),
-                    "Submitted",
-                );
-                state.toast("Payment submitted.");
-                state.refresh();
-                step.set(Step::Done);
-                wipe(password);
-            });
+            let (symbol, typed) = (symbol.clone(), amount.read().trim().to_string());
+            run_tool(
+                send,
+                "send_asset",
+                build_args(true).build(),
+                move |answer| {
+                    let amount_text = resolved_amount(&typed, Some(answer));
+                    state.log(
+                        ActivityKind::Sent,
+                        &format!("Sent {symbol}"),
+                        &format!("− {amount_text} {symbol}"),
+                        "Submitted",
+                    );
+                    state.toast("Payment submitted.");
+                    state.refresh();
+                    step.set(Step::Done);
+                    wipe(password);
+                },
+            );
         }
     };
 
@@ -267,7 +274,10 @@ pub fn SendSheet(initial: Option<String>) -> Element {
     let simulation_ok = simulation
         .as_ref()
         .is_none_or(|s| crate::model::verdict(s) != Some(false));
-    let summary_amount = format!("{} {}", amount.read().trim(), symbol);
+    let everything = is_max(&amount.read());
+    // For the maximum, what the wallet worked out: first in the review, then what was sent.
+    let worked_out = sent.as_ref().or(simulation.as_ref());
+    let summary_amount = format!("{} {}", resolved_amount(&amount.read(), worked_out), symbol);
     let busy = simulate.read().is_busy() || send.read().is_busy();
     let heading = match *step.read() {
         Step::Form => "Send with confidence.",
@@ -295,13 +305,19 @@ pub fn SendSheet(initial: Option<String>) -> Element {
                         }
                     }
                     Field { label: "Recipient address", value: to, placeholder: "Paste the address" }
-                    Field { label: "Amount", value: amount, placeholder: "0.00", kind: "number" }
+                    div { class: "field",
+                        label { r#for: "send-amount", "Amount" }
+                        div { class: "input-row",
+                            AmountInput { id: "send-amount", label: "Amount", value: amount }
+                            MaxButton { value: amount }
+                        }
+                    }
                     div { class: "balance-line",
                         if let Some(a) = held.clone() {
                             span {
                                 "Available: "
                                 strong { "{trim_amount(&a.balance, 8)} {a.symbol}" }
-                                if a.is_native() {
+                                if a.is_native() && !everything {
                                     span { class: "sub", " · keep a little for network fees" }
                                 }
                             }
@@ -316,6 +332,9 @@ pub fn SendSheet(initial: Option<String>) -> Element {
                         }
                     }
                     TaskStatus { task: balance_task, label: "Reading your balance…" }
+                    if everything {
+                        MaxNotice { chain, symbol: symbol.clone(), native }
+                    }
                     details { class: "tech",
                         summary { "Advanced options" }
                         if chain == Blockchain::Ethereum {
@@ -338,6 +357,9 @@ pub fn SendSheet(initial: Option<String>) -> Element {
                         Detail { label: "To", value: full_to.clone() }
                         Detail { label: "Wallet", value: wallet_name.clone() }
                         Detail { label: "Network", value: network_label.clone() }
+                    }
+                    if everything {
+                        Notice { "This is everything the wallet can send. The exact amount is worked out again when you approve, so it can differ slightly with the network fee." }
                     }
                     if let Some(result) = simulation.clone() {
                         ReviewView { review: result }
@@ -484,6 +506,18 @@ pub fn AssetSheet(asset: Asset) -> Element {
     }
 }
 
+/// The typed amount; for the maximum, the amount the wallet's answer gives.
+fn resolved_amount(typed: &str, answer: Option<&Value>) -> String {
+    let found = answer
+        .filter(|_| is_max(typed))
+        .map(|a| text(a, "amount"))
+        .unwrap_or_default();
+    match found.as_str() {
+        "" => typed.trim().to_string(),
+        amount => amount.to_string(),
+    }
+}
+
 fn quote_part(quote: &Value, side: &str, key: &str) -> String {
     quote.get(side).map(|s| text(s, key)).unwrap_or_default()
 }
@@ -525,7 +559,7 @@ pub fn SwapReviewSheet(draft: SwapDraft) -> Element {
     let base = {
         let draft = draft.clone();
         let name = name.clone();
-        move || {
+        move |amount: &str| {
             Args::new()
                 .text("wallet_name", &name)
                 .text("password", &password.read())
@@ -534,17 +568,18 @@ pub fn SwapReviewSheet(draft: SwapDraft) -> Element {
                 .text("from_token", &draft.from_token)
                 .opt_int("to_chain_id", draft.chain_id)
                 .text("to_token", &draft.to_token)
-                .text("amount", &draft.amount)
+                .amount(amount)
                 .int("slippage_bps", slippage)
         }
     };
     let get_quote = {
         let base = base.clone();
+        let amount = draft.amount.clone();
         move |_| {
             if password.read().is_empty() {
                 return state.toast("Enter the wallet password to get a quote.");
             }
-            run_tool(quote_task, "get_swap_quote", base().build(), |_| {});
+            run_tool(quote_task, "get_swap_quote", base(&amount).build(), |_| {});
         }
     };
     let quote = quote_task.read().answer().cloned();
@@ -552,20 +587,23 @@ pub fn SwapReviewSheet(draft: SwapDraft) -> Element {
         .as_ref()
         .map(|q| quote_part(q, "to", "minimum_amount"))
         .unwrap_or_default();
+    // What was quoted is what gets swapped, also when the maximum was asked for.
+    let sold = resolved_amount(&draft.amount, quote.as_ref());
     // The quote moves a little before the swap is sent, so the floor sits slightly under the
     // minimum shown. Without one (a minimum that cannot be read) no floor is sent.
     let floor = reduce_by_bps(&minimum, MIN_RECEIVE_BUFFER_BPS).unwrap_or_default();
     let confirm = {
         let draft = draft.clone();
         let floor = floor.clone();
+        let sold = sold.clone();
         move |_| {
-            let draft = draft.clone();
-            let args = base().opt("min_receive", &floor).build();
+            let (draft, sold) = (draft.clone(), sold.clone());
+            let args = base(&sold).opt("min_receive", &floor).build();
             run_tool(swap_task, "swap_tokens", args, move |_| {
                 state.log(
                     ActivityKind::Swapped,
                     &format!("Swapped {} → {}", draft.from_symbol, draft.to_symbol),
-                    &format!("− {} {}", draft.amount, draft.from_symbol),
+                    &format!("− {sold} {}", draft.from_symbol),
                     "Submitted",
                 );
                 state.toast("Swap submitted.");
@@ -589,7 +627,7 @@ pub fn SwapReviewSheet(draft: SwapDraft) -> Element {
             if *done.read() {
                 div { class: "empty",
                     div { class: "success-symbol", "✓" }
-                    h2 { "{draft.amount} {draft.from_symbol} → {draft.to_symbol}" }
+                    h2 { "{sold} {draft.from_symbol} → {draft.to_symbol}" }
                     p { class: "sub gap", "The wallet locked again." }
                 }
                 if let Some(result) = finished {
@@ -634,7 +672,7 @@ pub fn SwapReviewSheet(draft: SwapDraft) -> Element {
                     rsx! {
                         p { class: "step-label", "REVIEW → APPROVE → RESULT" }
                         div { class: "panel",
-                            h2 { "{draft.amount} {draft.from_symbol} → {expected} {draft.to_symbol}" }
+                            h2 { "{sold} {draft.from_symbol} → {expected} {draft.to_symbol}" }
                             Detail { label: "Receive token", value: receive_token }
                             Detail { label: "Minimum received", value: format!("{min_shown} {}", draft.to_symbol) }
                             if !floor.is_empty() {
@@ -665,7 +703,7 @@ pub fn SwapReviewSheet(draft: SwapDraft) -> Element {
                 }
             } else {
                 div { class: "panel",
-                    h2 { "{draft.amount} {draft.from_symbol} → {draft.to_symbol}" }
+                    h2 { "{sold} {draft.from_symbol} → {draft.to_symbol}" }
                     Detail { label: "Wallet", value: name.clone() }
                     Detail { label: "Slippage", value: slippage_text.clone() }
                 }

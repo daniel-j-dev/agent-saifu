@@ -1260,3 +1260,75 @@ fn passwords_never_appear_in_any_output_or_error() {
         assert!(!out.contains(secret) && !out.contains("x-wrong-password"));
     }
 }
+
+// ---- sending everything -------------------------------------------------------------------------
+
+#[test]
+fn sending_all_sol_leaves_exactly_nothing() {
+    for (priority, fee) in [(None, 5_002), (Some("0"), 5_000), (Some("0.0001"), 105_000)] {
+        let f = funded();
+        pay(&f, 5_000_000_000 - fee, fee);
+        let params = IntentParams {
+            to: Some(key_text(2)),
+            asset: Some("native".to_string()),
+            amount: Some("max".to_string()),
+            priority_fee: priority.map(str::to_string),
+            ..IntentParams::default()
+        };
+        let amount = crate::solana::tokens::format_sol(5_000_000_000 - fee);
+        let dry = f
+            .service
+            .solana_simulate_transaction("w", PW, &params)
+            .unwrap();
+        let sent = f
+            .service
+            .solana_send_asset_with_priority("w", PW, "native", &key_text(2), "max", priority)
+            .unwrap();
+        for v in [&dry, &sent] {
+            assert_eq!(text(v, &["amount"]), amount);
+            assert!(
+                field(v, &["warnings"])
+                    .to_json()
+                    .contains("enough SOL for gas")
+            );
+        }
+        let t = submitted(&f);
+        assert_signed_by_wallet(&t);
+        assert_eq!(tx::fee_estimate(&t.message, &t.message.account_keys), fee);
+        let moved = Op::SolTransfer {
+            from: owner(),
+            to: key(2),
+            lamports: 5_000_000_000 - fee,
+        };
+        assert_eq!(ops_of(&t).last(), Some(&moved));
+    }
+}
+
+#[test]
+fn a_balance_below_the_fee_cannot_be_sent() {
+    for balance in [0, 5_000, 5_001] {
+        let f = funded();
+        f.world
+            .borrow_mut()
+            .accounts
+            .insert(owner(), system_account(balance));
+        let err = f
+            .service
+            .solana_send_asset("w", PW, "native", &key_text(2), "max")
+            .unwrap_err();
+        assert!(err.contains("SOL"), "{err}");
+        assert_eq!(f.mock.count("sendTransaction"), 0);
+    }
+}
+
+#[test]
+fn sending_all_of_a_token_empties_its_account() {
+    let f = funded();
+    give_usdc(&f, 2_500_000);
+    let v = f
+        .service
+        .solana_send_asset("w", PW, USDC, &key_text(2), "max")
+        .unwrap();
+    assert_eq!(text(&v, &["amount"]), "2.5");
+    assert!(items(&v, &["warnings"]).is_empty());
+}

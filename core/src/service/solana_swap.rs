@@ -23,6 +23,11 @@ const PRICE_INSTRUCTION_BYTES: usize = 16;
 /// How many accounts the route may use, tried in turn until the transaction fits.
 const ROUTE_ACCOUNT_LIMITS: [Option<u32>; 3] = [None, Some(40), Some(28)];
 
+/// SOL kept back when a wallet swaps all of its SOL: the swap wraps the SOL in a temporary token
+/// account and may open two more (about 0.00204 SOL each), the fees come on top, and the wallet's
+/// own account must keep its rent-exempt minimum (about 0.0009 SOL).
+const MAX_SWAP_SOL_RESERVE: u64 = 10_000_000;
+
 struct Leg {
     mint: Pubkey,
     native: bool,
@@ -54,6 +59,8 @@ struct FeePlan {
 struct SwapPlan {
     from: Leg,
     to: Leg,
+    /// Whether as much as possible is sold.
+    max: bool,
     amount: u64,
     quote: ssw::Quote,
     transaction: Transaction,
@@ -106,6 +113,43 @@ impl WalletService {
             .sum())
     }
 
+    /// The most of `from` that can be sold. Jupiter takes tokens from the wallet's standard token
+    /// account only.
+    fn solana_max_swap_amount(
+        s: &Session<'_>,
+        from: &Leg,
+        balance: u128,
+        priority_fee: Option<u64>,
+    ) -> Result<u64, String> {
+        if from.native {
+            let reserve = u128::from(MAX_SWAP_SOL_RESERVE) + u128::from(priority_fee.unwrap_or(0));
+            return balance
+                .checked_sub(reserve)
+                .filter(|left| *left > 0)
+                .and_then(|left| u64::try_from(left).ok())
+                .ok_or_else(|| {
+                    format!(
+                        "the wallet's {} SOL does not cover the {} SOL kept for fees and token account deposits, so there is nothing left to swap",
+                        tokens::format_amount(balance, tx::SOL_DECIMALS),
+                        tokens::format_amount(reserve, tx::SOL_DECIMALS)
+                    )
+                });
+        }
+        let standard = saddr::associated_token_address(&s.owner, &from.mint, &from.program)?;
+        s.rpc
+            .token_accounts_for_mint(&s.owner, &from.mint)?
+            .iter()
+            .find(|t| t.address == standard)
+            .map(|t| t.amount)
+            .filter(|amount| *amount > 0)
+            .ok_or_else(|| {
+                format!(
+                    "the wallet holds no {} in its standard token account",
+                    from.symbol
+                )
+            })
+    }
+
     /// The fee recipient's token account for the token bought, and whether it has to be opened.
     fn solana_fee_plan(&self, s: &Session<'_>, to: &Leg) -> Result<Option<FeePlan>, String> {
         let Some(fee) = &self.solana_swap.fee else {
@@ -151,8 +195,12 @@ impl WalletService {
         if from.mint == to.mint {
             return Err("from_token and to_token are the same token".to_string());
         }
-        let amount =
-            tokens::parse_amount(&p.amount, from.decimals).map_err(|e| format!("'amount': {e}"))?;
+        let max = is_max(&p.amount);
+        let exact = match max {
+            true => 0,
+            false => tokens::parse_amount(&p.amount, from.decimals)
+                .map_err(|e| format!("'amount': {e}"))?,
+        };
         let slippage_bps = ssw::validate_slippage(p.slippage_bps)?;
         let min_receive = match &p.min_receive {
             Some(m) => Some(
@@ -161,6 +209,10 @@ impl WalletService {
             None => None,
         };
         let balance = Self::solana_swap_balance(s, &from)?;
+        let amount = match max {
+            true => Self::solana_max_swap_amount(s, &from, balance, priority_fee)?,
+            false => exact,
+        };
         if require_balance && balance < u128::from(amount) {
             return Err(format!(
                 "insufficient {} balance: the wallet holds {} but the swap needs {}",
@@ -283,6 +335,7 @@ impl WalletService {
         Ok(SwapPlan {
             from,
             to,
+            max,
             amount,
             quote,
             transaction,
@@ -484,7 +537,16 @@ impl WalletService {
             ),
         ];
         pairs.push(("warnings", Value::Array(warnings)));
-        Value::object(pairs)
+        let report = Value::object(pairs);
+        if !plan.max {
+            return report;
+        }
+        let warnings = match plan.from.native {
+            true => vec![max_native_warning(Blockchain::Solana, "SOL")],
+            false => vec![],
+        };
+        let amount = tokens::format_amount(u128::from(plan.amount), plan.from.decimals);
+        with_max(report, &plan.from.symbol, amount, warnings)
     }
 
     /// Previews a swap on Solana. Nothing is signed or sent.

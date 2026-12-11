@@ -1395,6 +1395,23 @@ select {
   margin: 6px 0 4px;
   min-height: 28px;
 }
+.max-btn {
+  flex: none;
+  min-height: 32px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: #f6f8f1;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+.max-btn.active {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: #fff;
+}
 .balance-line strong {
   color: var(--ink);
   font-weight: 600;

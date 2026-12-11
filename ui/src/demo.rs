@@ -83,6 +83,16 @@ impl Engine {
             let count = tokens.map_or(0, Vec::len);
             return Ok(Value::Array(vec![Value::str(DEMO_ICON); count]));
         }
+        let everything = args.get("max") == Some(&Value::Bool(true));
+        if everything && matches!(name, "simulate_transaction" | "send_asset") {
+            let symbol = crate::fmt::chain_symbol(
+                agent_saifu_core::blockchain::Blockchain::parse(&chain)
+                    .unwrap_or(agent_saifu_core::blockchain::Blockchain::Ethereum),
+            );
+            return Ok(parse(&format!(
+                r#"{{"success":true,"max":true,"asset":"{symbol}","amount":"1.23456789","warnings":["Demo: this uses up the wallet's {symbol}."]}}"#
+            )));
+        }
         let needs_password = args.get("password").is_some();
         if needs_password
             && args
