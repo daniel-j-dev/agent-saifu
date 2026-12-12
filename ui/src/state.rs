@@ -70,6 +70,11 @@ pub enum Sheet {
     Session(String),
     Proposal(String),
     About,
+    AgentSettings,
+    /// Lets the agent use this wallet.
+    AgentAccess(String),
+    /// Shown once, after the first sign-in with ChatGPT.
+    AgentPlan,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -117,6 +122,8 @@ pub struct AppState {
     pub activity: Signal<Vec<ActivityItem>>,
     pub history: Signal<Option<(String, Value)>>,
     pub slippage_bps: Signal<u64>,
+    /// The wallets the user gave the agent access to. Their passwords are on the wallet's thread.
+    pub agent_access: Signal<Vec<String>>,
 }
 
 static TOAST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -161,6 +168,7 @@ impl AppState {
             activity: Signal::new(vec![]),
             history: Signal::new(None),
             slippage_bps: Signal::new(100),
+            agent_access: Signal::new(vec![]),
         }
     }
 
@@ -173,10 +181,6 @@ impl AppState {
     }
 
     pub fn go(mut self, tab: Tab) {
-        // The agent page is not built yet, so its tab does nothing.
-        if tab == Tab::Agent {
-            return;
-        }
         self.screen.set(None);
         self.tab.set(tab);
     }
@@ -404,10 +408,29 @@ impl AppState {
         });
     }
 
-    /// Drops what the app remembers of a wallet (after it is renamed or removed).
-    pub fn forget(mut self, name: &str) {
+    /// Drops what the screens remember of a wallet.
+    pub fn drop_wallet(mut self, name: &str) {
         self.snapshots.write().retain(|s| s.wallet != name);
+        self.agent_access.write().retain(|w| w != name);
         self.objects.set(None);
+        if self.selected.peek().as_deref() == Some(name) {
+            self.selected.set(None);
+        }
+    }
+
+    /// Reads a wallet's balances again if it was unlocked before. For background tasks.
+    pub async fn reload(self, backend: &Backend, name: &str) {
+        if self.snapshots.peek().iter().any(|s| s.wallet == name) {
+            let args = Args::new().text("wallet_name", name).build();
+            if let Ok(answer) = backend.call(REFRESH, args).await {
+                self.store_snapshot(parse_balances(name, &answer));
+            }
+        }
+    }
+
+    /// Drops what the app remembers of a wallet (after it is renamed or removed).
+    pub fn forget(self, name: &str) {
+        self.drop_wallet(name);
         let backend = consume_context::<Backend>();
         let args = Args::new().text("wallet_name", name).build();
         spawn_forever(async move {

@@ -50,6 +50,9 @@ pub fn SheetHost() -> Element {
                 Sheet::Connect => rsx! { connect::ConnectSheet {} },
                 Sheet::Sessions => rsx! { connect::SessionsSheet {} },
                 Sheet::Session(topic) => rsx! { connect::SessionSheet { topic } },
+                Sheet::AgentSettings => rsx! { crate::agent::AgentSettingsSheet {} },
+                Sheet::AgentAccess(wallet) => rsx! { crate::agent::AgentAccessSheet { wallet } },
+                Sheet::AgentPlan => rsx! { crate::agent::PlanSheet {} },
                 Sheet::Proposal(id) => rsx! { connect::ProposalSheet { id } },
             }
         }

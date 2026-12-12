@@ -8,6 +8,7 @@ use std::time::Duration;
 use agent_saifu_core::json::{self, Value};
 
 use crate::backend::{
+    AGENT_CALL, AGENT_GRANT, AGENT_HOLDS_PASSWORD, AGENT_REVOKE, AGENT_SWITCH, AGENT_TOOLS,
     CallResult, FORGET, IMAGE, OBJECTS, REFRESH, SWITCH_NETWORK, TOKEN_ICONS, TOKEN_SEARCH, UNLOCK,
 };
 use crate::tokens::{Hit, hits_value, rank};
@@ -63,6 +64,18 @@ impl Engine {
             .find(|(n, _, _)| *n == wallet)
             .map(|(_, c, _)| c.clone())
             .unwrap_or_else(|| "Ethereum".into());
+        match name {
+            AGENT_SWITCH => return Ok(Value::Bool(true)),
+            AGENT_TOOLS => return Ok(parse(r#"{"tools":[]}"#)),
+            AGENT_HOLDS_PASSWORD => return Ok(Value::Bool(false)),
+            AGENT_REVOKE => return Ok(parse(r#"{"status":"removed"}"#)),
+            AGENT_GRANT => return self.run(UNLOCK, args),
+            AGENT_CALL => {
+                let tool = args.get("tool").and_then(Value::as_str).unwrap_or_default();
+                return self.run(tool, args.get("arguments").unwrap_or(&Value::Null));
+            }
+            _ => {}
+        }
         if name == TOKEN_SEARCH {
             let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or_default();
             return Ok(hits_value(&rank(

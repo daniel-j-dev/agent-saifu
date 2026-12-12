@@ -3,6 +3,7 @@
 // The demo wallet bypasses the real one, so some of its plumbing is unused there.
 #![cfg_attr(feature = "demo", allow(dead_code))]
 
+mod agent;
 mod app;
 mod backend;
 #[cfg(feature = "demo")]

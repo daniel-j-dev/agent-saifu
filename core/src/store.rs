@@ -59,7 +59,7 @@ pub fn default_dir() -> Result<PathBuf, String> {
 }
 
 #[cfg(unix)]
-pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
+pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new()
         .recursive(true)
@@ -68,7 +68,7 @@ pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
+pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
     fs::create_dir_all(path)
 }
 
@@ -96,6 +96,17 @@ pub fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("cannot write file: {e}"))?;
     file.sync_all()
         .map_err(|e| format!("cannot sync file: {e}"))
+}
+
+/// Writes a private file in `path`'s existing folder, replacing an older one in one step.
+pub fn replace_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let suffix = hex::encode(&random::random_array::<8>()?);
+    let tmp = path.with_extension(format!("tmp-{suffix}"));
+    write_new_private_file(&tmp, bytes)?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("cannot replace file: {e}")
+    })
 }
 
 pub struct Store {
@@ -461,6 +472,22 @@ mod tests {
         fs::write(&wrong, record("good").to_json().to_json()).unwrap();
         assert_eq!(s.list().unwrap().len(), 1);
         assert!(s.load("other").is_err());
+    }
+
+    #[test]
+    fn a_private_file_is_replaced_in_one_step() {
+        let dir = TempDir::new();
+        let path = dir.0.join("x.json");
+        replace_private_file(&path, b"one").unwrap();
+        replace_private_file(&path, b"two").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1, "no leftovers");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     #[test]

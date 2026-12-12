@@ -2,7 +2,7 @@
 
 A [Dioxus](https://dioxuslabs.com) 0.7 app for desktop, Android and iOS. It is a separate crate: the wallet lives in [`../core`](../core) and keeps working on its own through MCP. Nothing in `core/` depends on this folder.
 
-The design follows [`../saifu-app-design`](../saifu-app-design): one vertical column that is the same on phones and desktops, with Wallet, Swap, Activity, Agent and Settings tabs. The **Agent** tab is shown but does nothing yet.
+The design follows [`../saifu-app-design`](../saifu-app-design): one vertical column that is the same on phones and desktops, with Wallet, Swap, Activity, Agent and Settings tabs. The **Agent** tab is a chat with a model that uses the wallet's tools.
 
 ## How it talks to the wallet
 
@@ -29,6 +29,7 @@ Wallets are stored in `$AGENT_SAIFU_HOME` (default `~/.agent-saifu`, the same pl
 | NFTs and other objects of a Sui wallet, with their images, including those in its kiosks | Wallet tab → Objects |
 | Send (with review and simulation first, and a MAX button), receive (QR), asset details | Wallet tab |
 | Switch a Sui or Solana wallet between Mainnet, Testnet and Devnet; a test network is labelled on the wallet card | Wallet tab → network name next to "Your assets" |
+| Agent: off and without any connection until *Enable agent* is clicked; sign in with ChatGPT, or use a ChatGPT or Claude API key; choose the model; give it access to wallets (the password is typed once); approve what it does with a tap, or turn approvals off; switches for everything dangerous | Agent tab |
 | Swap with token search, a MAX button, route, fees and minimum received shown before approval, slippage setting | Swap tab |
 | Refresh balances on every screen without the password | ↻ in the header |
 | Connect an app by WalletConnect link, approve or decline, disconnect | Wallet tab → Connect, Settings → Connected apps |
@@ -124,6 +125,7 @@ Pure logic (formatting, parsing the wallet's JSON, QR encoding, argument buildin
 
 ## Layout
 
+- `src/agent/`: the Agent tab. `policy.rs` (what it may do), `manual.rs` (`SKILL.md` and `spec.md` for the model), `run.rs` (the loop between model and tools), `mod.rs` (the app's side: approvals, state), `client.rs`, `claude.rs`, `openai.rs`, `chatgpt.rs` (providers and sign-in), `view.rs` (screens)
 - `src/backend.rs`: worker thread and tool calls; `src/demo.rs`: canned data for the `demo` feature
 - `src/model.rs`: typed views of the wallet's JSON; `src/fmt.rs`: text helpers
 - `src/state.rs`: shared state, sheets, polling of WalletConnect

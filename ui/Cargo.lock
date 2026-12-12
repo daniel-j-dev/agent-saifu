@@ -71,7 +71,10 @@ dependencies = [
  "dioxus",
  "futures-channel",
  "qrcode",
+ "ring",
  "tokio",
+ "ureq",
+ "webbrowser",
 ]
 
 [[package]]
