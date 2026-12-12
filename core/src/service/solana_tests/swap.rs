@@ -1038,3 +1038,39 @@ fn tool_fx_with_swap(body: String) -> (Fx, Toolbox) {
     };
     (fx, Toolbox::new(service))
 }
+
+#[test]
+fn swapping_all_sol_keeps_a_reserve_for_fees_and_deposits() {
+    let w = swap_world();
+    {
+        let mut state = w.borrow_mut();
+        let spent = 5_000_000_000 - state.post[&owner()].lamports;
+        state.accounts.insert(owner(), system_account(110_000_000));
+        state
+            .post
+            .insert(owner(), system_account(110_000_000 - spent));
+    }
+    let f = swap_fx_in(w, sol_to_usdc(), |s| s);
+    let p = SwapParams {
+        amount: "max".to_string(),
+        ..params()
+    };
+    let quote = quote_of(&f, &p).unwrap();
+    assert_eq!(text(&quote, &["from", "amount"]), "0.1");
+    assert_eq!(text(&quote, &["amount"]), "0.1");
+    assert!(
+        field(&quote, &["warnings"])
+            .to_json()
+            .contains("enough SOL for gas")
+    );
+    swap_of(&f, &p).unwrap();
+    f.world
+        .borrow_mut()
+        .accounts
+        .insert(owner(), system_account(10_000_000));
+    assert!(
+        quote_of(&f, &p)
+            .unwrap_err()
+            .contains("nothing left to swap")
+    );
+}

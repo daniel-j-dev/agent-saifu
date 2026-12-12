@@ -3,7 +3,10 @@
 use agent_saifu_core::blockchain::Blockchain;
 use dioxus::prelude::*;
 
-use crate::fmt::{chain_symbol, looks_like_amount, supports_swaps, trim_amount};
+use crate::fmt::{
+    chain_symbol, is_amount_or_max, is_max, is_test_network, network_label, supports_swaps,
+    trim_amount,
+};
 use crate::model::Asset;
 use crate::pages::wallet_gate;
 use crate::picker::{TokenChoice, TokenPicker};
@@ -91,7 +94,7 @@ pub fn SwapPage() -> Element {
         return rsx! {};
     };
     let mut from_pick = use_signal(|| None::<TokenChoice>);
-    let mut amount = use_signal(|| "0.1".to_string());
+    let amount = use_signal(|| "0.1".to_string());
     let mut picked = use_signal(|| None::<TokenChoice>);
 
     if !supports_swaps(wallet.chain) {
@@ -102,6 +105,21 @@ pub fn SwapPage() -> Element {
                 h2 { "Bitcoin stays Bitcoin." }
                 p { class: "sub gap", "Native Bitcoin swaps are not supported. Choose an Ethereum, Sui, or Solana wallet to swap on its network." }
                 button { class: "primary", onclick: move |_| state.open(Sheet::Wallets), "Choose another wallet" }
+            }
+        };
+    }
+
+    let network = state.call_network(&wallet);
+    if is_test_network(&network) {
+        let label = network_label(wallet.chain, &network);
+        return rsx! {
+            Intro { title: "Swap", subtitle: "Move between assets, without the complexity." }
+            div { class: "empty",
+                div { class: "agent-mark", "⇄" }
+                h2 { "Swaps need mainnet." }
+                p { class: "sub gap", "{wallet.name} is on {label}, where there are no swaps. Switch it to mainnet to trade." }
+                button { class: "primary", onclick: move |_| state.open(Sheet::Networks), "Switch network" }
+                button { class: "secondary", onclick: move |_| state.open(Sheet::Wallets), "Choose another wallet" }
             }
         };
     }
@@ -164,7 +182,7 @@ pub fn SwapPage() -> Element {
             (from_asset.clone(), from_symbol.clone(), receive.clone());
         move |_| {
             let text_amount = amount.read().trim().to_string();
-            if !looks_like_amount(&text_amount) {
+            if !is_amount_or_max(&text_amount) {
                 return state.toast("Enter an amount greater than zero.");
             }
             let Some(receive) = receive.clone() else {
@@ -200,6 +218,7 @@ pub fn SwapPage() -> Element {
         }
     };
 
+    let everything = is_max(&amount.read());
     let several_networks = snapshot.as_ref().is_some_and(|s| s.networks().len() > 1);
     let slippage = *state.slippage_bps.read() as f64 / 100.0;
     let wallet_name = wallet.name.clone();
@@ -224,16 +243,17 @@ pub fn SwapPage() -> Element {
                 search: false,
                 show_network: several_networks,
                 on_pick: move |choice| from_pick.set(Some(choice)),
-                input {
-                    class: "amount",
-                    aria_label: "Amount to swap",
-                    inputmode: "decimal",
-                    value: "{amount}",
-                    autocomplete: "off",
-                    oninput: move |e| amount.set(e.value()),
-                }
+                AmountInput { class: "amount", label: "Amount to swap", value: amount }
             }
-            BalanceLine { held: from_held, unlocked, known, native_hint: true }
+            div { class: "row between",
+                div { class: "grow",
+                    BalanceLine { held: from_held, unlocked, known, native_hint: !everything }
+                }
+                MaxButton { value: amount }
+            }
+            if everything {
+                MaxNotice { chain: wallet.chain, symbol: from_symbol.clone(), native: from_asset == "native" }
+            }
         }
         button { class: "swap-arrow", aria_label: "Reverse swap", onclick: reverse, "⇅" }
         div { class: "swapbox",

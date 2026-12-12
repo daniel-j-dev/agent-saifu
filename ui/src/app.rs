@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use dioxus::prelude::*;
 
+use crate::agent::{AgentPage, AgentState};
 use crate::backend::Backend;
+use crate::images::use_wallet_icons;
 use crate::pages::{ActivityPage, SettingsPage, WalletPage};
 use crate::sheets::SheetHost;
 use crate::state::{AppState, Sheet, Tab};
@@ -19,12 +21,17 @@ const POLL_EVERY: Duration = Duration::from_secs(3);
 pub fn App() -> Element {
     let backend = use_context_provider(Backend::start);
     let state = use_context_provider(AppState::new);
+    let agent = use_context_provider(AgentState::new);
+    use_wallet_icons(state);
 
     use_future({
         let backend = backend.clone();
         move || {
             let backend = backend.clone();
-            async move { state.refresh_wallets(&backend).await }
+            async move {
+                agent.tell_wallet(&backend).await;
+                state.refresh_wallets(&backend).await
+            }
         }
     });
     // Connected apps can ask for something at any time, so look for news while the app is open.
@@ -80,7 +87,8 @@ pub fn App() -> Element {
                     TransactionScreen { key: "{id}", id }
                 } else {
                     match *state.tab.read() {
-                        Tab::Wallet | Tab::Agent => rsx! { WalletPage {} },
+                        Tab::Wallet => rsx! { WalletPage {} },
+                        Tab::Agent => rsx! { AgentPage {} },
                         Tab::Swap => rsx! { SwapPage {} },
                         Tab::Activity => rsx! { ActivityPage {} },
                         Tab::Settings => rsx! { SettingsPage {} },
@@ -115,6 +123,7 @@ fn TabBar() -> Element {
         *state.tab.read()
     };
     let waiting = state.requests.read().len();
+    let agent_asks = use_context::<AgentState>().pending.read().is_some();
     rsx! {
         nav {
             for (tab , label) in [(Tab::Wallet, "Wallet"), (Tab::Swap, "Swap"), (Tab::Activity, "Activity"), (Tab::Agent, "Agent"), (Tab::Settings, "Settings")] {
@@ -122,8 +131,6 @@ fn TabBar() -> Element {
                     key: "{label}",
                     class: if active == tab { "active" } else { "" },
                     aria_current: if active == tab { "page" } else { "false" },
-                    aria_disabled: if tab == Tab::Agent { "true" } else { "false" },
-                    title: if tab == Tab::Agent { "Coming soon" } else { "" },
                     onclick: move |_| state.go(tab),
                     span { class: "navicon",
                         svg { view_box: "0 0 24 24",
@@ -145,6 +152,9 @@ fn TabBar() -> Element {
                         }
                         if tab == Tab::Activity && waiting > 0 {
                             span { class: "nav-badge", "{waiting}" }
+                        }
+                        if tab == Tab::Agent && agent_asks {
+                            span { class: "nav-badge", "1" }
                         }
                     }
                     "{label}"

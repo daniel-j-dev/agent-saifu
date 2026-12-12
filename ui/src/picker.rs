@@ -8,9 +8,11 @@ use dioxus::prelude::*;
 
 use crate::backend::{Args, Backend, TOKEN_SEARCH};
 use crate::fmt::{short_address, trim_amount};
+use crate::images::TokenIcon;
 use crate::model::Asset;
+use crate::state::AppState;
 use crate::tokens::{Hit, Net, hits_from_value, looks_like_address};
-use crate::widgets::{Alert, Busy, Coin};
+use crate::widgets::{Alert, Busy};
 
 /// A token chosen for a swap.
 #[derive(Clone, Debug, PartialEq)]
@@ -87,6 +89,7 @@ pub fn TokenPicker(
     /// Shown to the left of the button.
     children: Element,
 ) -> Element {
+    let state_icons = use_context::<AppState>();
     let mut open = use_signal(|| false);
     let mut query = use_signal(String::new);
     let mut found = use_signal(|| Found::Idle);
@@ -107,10 +110,17 @@ pub fn TokenPicker(
             }
         })
         .unwrap_or_else(|| "Select token".to_string());
-    let icon = selected
+    let (icon, icon_token, icon_chain, icon_network) = selected
         .as_ref()
-        .map(|s| s.symbol.clone())
-        .unwrap_or_else(|| "?".to_string());
+        .map(|s| {
+            (
+                s.symbol.clone(),
+                s.token.clone(),
+                s.chain,
+                s.network.clone(),
+            )
+        })
+        .unwrap_or_else(|| ("?".to_string(), String::new(), None, String::new()));
 
     let on_input = {
         let net = net.clone();
@@ -141,7 +151,11 @@ pub fn TokenPicker(
                     return;
                 }
                 found.set(match result {
-                    Ok(answer) => Found::Done(hits_from_value(&answer)),
+                    Ok(answer) => {
+                        let hits = hits_from_value(&answer);
+                        state_icons.remember_icons(chain_id, &hits);
+                        Found::Done(hits)
+                    }
                     Err(message) => Found::Failed(message),
                 });
             });
@@ -177,7 +191,7 @@ pub fn TokenPicker(
                     aria_haspopup: "listbox",
                     aria_expanded: "{is_open}",
                     onclick: move |_| open.toggle(),
-                    Coin { symbol: icon, small: true }
+                    TokenIcon { symbol: icon, token: icon_token, chain_id: icon_chain, network: icon_network, small: true }
                     span { class: "picker-label", "{label}" }
                     span { class: "picker-caret", "⌄" }
                 }
@@ -214,6 +228,8 @@ pub fn TokenPicker(
                                 rsx! {
                                     TokenRow {
                                         symbol: "?".to_string(),
+                                        token: token.clone(),
+                                        chain_id,
                                         title: "Use this address".to_string(),
                                         sub: short_address(&token),
                                         verified: false,
@@ -242,6 +258,9 @@ pub fn TokenPicker(
                                     rsx! {
                                         TokenRow {
                                             symbol: asset.symbol.clone(),
+                                            token: asset.asset.clone(),
+                                            chain_id: asset.chain_id.or(chain_id),
+                                            network: asset.network.clone(),
                                             title: asset.symbol.clone(),
                                             sub,
                                             verified: false,
@@ -287,6 +306,8 @@ pub fn TokenPicker(
                                     rsx! {
                                         TokenRow {
                                             symbol: hit.symbol.clone(),
+                                            token: hit.address.clone(),
+                                            chain_id,
                                             title: hit.symbol.clone(),
                                             sub,
                                             verified: hit.verified,
@@ -321,6 +342,9 @@ fn held_line(asset: &Asset) -> String {
 #[component]
 fn TokenRow(
     symbol: String,
+    token: String,
+    chain_id: Option<u64>,
+    #[props(default)] network: String,
     title: String,
     sub: String,
     verified: bool,
@@ -328,7 +352,7 @@ fn TokenRow(
 ) -> Element {
     rsx! {
         button { class: "picker-row", role: "option", onclick: move |e| onpick.call(e),
-            Coin { symbol }
+            TokenIcon { symbol, token, chain_id, network }
             span { class: "grow",
                 strong {
                     "{title}"

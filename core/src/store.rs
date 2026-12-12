@@ -1,5 +1,5 @@
-//! On-disk wallet storage. Each wallet is one JSON file holding only its name, chain and
-//! encrypted vault; addresses, balances, networks and keys exist solely inside the vault.
+//! On-disk wallet storage. Each wallet is one JSON file holding only its name, chain, signature
+//! scheme (when it is not the chain's usual one) and encrypted vault; addresses, balances, networks and keys exist solely inside the vault.
 
 use std::fs;
 use std::io::Write;
@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::blockchain::Blockchain;
 use crate::crypto::{hex, random, sha2::sha256};
 use crate::json::{self, Value};
+use crate::signature_scheme::SignatureScheme;
 use crate::vault::EncryptedVault;
 
 pub const MAX_NAME_CHARS: usize = 64;
@@ -18,6 +19,9 @@ const MAX_FILE_BYTES: u64 = 1024 * 1024;
 pub struct WalletRecord {
     pub name: String,
     pub blockchain: Blockchain,
+    /// A label so locked wallets can be described. The vault decides which key is used, and
+    /// unlocking refuses a wallet whose label disagrees with it.
+    pub scheme: SignatureScheme,
     pub vault: EncryptedVault,
 }
 
@@ -55,7 +59,7 @@ pub fn default_dir() -> Result<PathBuf, String> {
 }
 
 #[cfg(unix)]
-pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
+pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new()
         .recursive(true)
@@ -64,7 +68,7 @@ pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
+pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
     fs::create_dir_all(path)
 }
 
@@ -94,18 +98,33 @@ pub fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("cannot sync file: {e}"))
 }
 
+/// Writes a private file in `path`'s existing folder, replacing an older one in one step.
+pub fn replace_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let suffix = hex::encode(&random::random_array::<8>()?);
+    let tmp = path.with_extension(format!("tmp-{suffix}"));
+    write_new_private_file(&tmp, bytes)?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("cannot replace file: {e}")
+    })
+}
+
 pub struct Store {
     dir: PathBuf,
 }
 
 impl WalletRecord {
     pub fn to_json(&self) -> Value {
-        Value::object(vec![
+        let mut pairs = vec![
             ("version", Value::int(FORMAT_VERSION)),
             ("name", Value::str(&self.name)),
             ("blockchain", Value::str(self.blockchain.id())),
-            ("vault", self.vault.to_json()),
-        ])
+        ];
+        if self.scheme != SignatureScheme::default_for(self.blockchain) {
+            pairs.push(("signatureScheme", Value::str(self.scheme.id())));
+        }
+        pairs.push(("vault", self.vault.to_json()));
+        Value::object(pairs)
     }
 
     pub fn from_json(v: &Value) -> Result<WalletRecord, String> {
@@ -121,9 +140,19 @@ impl WalletRecord {
             .and_then(Value::as_str)
             .ok_or("wallet file has no blockchain")?;
         let vault = v.get("vault").ok_or("wallet file has no vault")?;
+        let blockchain = Blockchain::parse(chain)?;
+        let scheme = match v.get("signatureScheme") {
+            None => SignatureScheme::default_for(blockchain),
+            Some(s) => s
+                .as_str()
+                .and_then(|s| SignatureScheme::parse(s).ok())
+                .filter(|s| s.works_on(blockchain))
+                .ok_or("wallet file has an invalid signature scheme")?,
+        };
         Ok(WalletRecord {
             name: validate_wallet_name(name)?,
-            blockchain: Blockchain::parse(chain)?,
+            blockchain,
+            scheme,
             vault: EncryptedVault::from_json(vault)?,
         })
     }
@@ -181,18 +210,19 @@ impl Store {
         self.read_file(&path)
     }
 
-    /// All wallets (names and chains only), sorted by name. Unreadable files are skipped.
-    pub fn list(&self) -> Result<Vec<(String, Blockchain)>, String> {
+    /// All wallets (names, chains and signature schemes only), sorted by name. Unreadable files
+    /// are skipped.
+    pub fn list(&self) -> Result<Vec<(String, Blockchain, SignatureScheme)>, String> {
         let entries = fs::read_dir(self.wallets_dir())
             .map_err(|e| format!("cannot read wallet directory: {e}"))?;
-        let mut out: Vec<(String, Blockchain)> = entries
+        let mut out: Vec<(String, Blockchain, SignatureScheme)> = entries
             .filter_map(Result::ok)
             .map(|e| e.path())
             .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
             .filter_map(|p| self.read_file(&p).ok())
-            .map(|r| (r.name, r.blockchain))
+            .map(|r| (r.name, r.blockchain, r.scheme))
             .collect();
-        out.sort_by_key(|(name, _)| name.to_lowercase());
+        out.sort_by_key(|(name, _, _)| name.to_lowercase());
         Ok(out)
     }
 
@@ -311,6 +341,7 @@ mod tests {
         WalletRecord {
             name: name.to_string(),
             blockchain: Blockchain::Ethereum,
+            scheme: SignatureScheme::Secp256k1,
             vault: dummy_vault(),
         }
     }
@@ -350,7 +381,7 @@ mod tests {
         s.create(&record("alpha")).unwrap();
         assert_eq!(s.load("ZED").unwrap().name, "Zed");
         assert!(s.exists("alpha"));
-        let names: Vec<_> = s.list().unwrap().into_iter().map(|(n, _)| n).collect();
+        let names: Vec<_> = s.list().unwrap().into_iter().map(|(n, _, _)| n).collect();
         assert_eq!(names, vec!["alpha", "Zed"]);
         assert!(s.load("missing").is_err());
         assert!(!s.exists("missing"));
@@ -410,7 +441,11 @@ mod tests {
         s.rename("main", "MAIN").unwrap();
         assert_eq!(
             s.list().unwrap(),
-            vec![("MAIN".to_string(), Blockchain::Ethereum)]
+            vec![(
+                "MAIN".to_string(),
+                Blockchain::Ethereum,
+                SignatureScheme::Secp256k1
+            )]
         );
     }
 
@@ -437,6 +472,53 @@ mod tests {
         fs::write(&wrong, record("good").to_json().to_json()).unwrap();
         assert_eq!(s.list().unwrap().len(), 1);
         assert!(s.load("other").is_err());
+    }
+
+    #[test]
+    fn a_private_file_is_replaced_in_one_step() {
+        let dir = TempDir::new();
+        let path = dir.0.join("x.json");
+        replace_private_file(&path, b"one").unwrap();
+        replace_private_file(&path, b"two").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1, "no leftovers");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn the_signature_scheme_is_written_only_when_it_is_not_the_usual_one() {
+        let mut r = record("w");
+        r.blockchain = Blockchain::Sui;
+        r.scheme = SignatureScheme::Ed25519;
+        let usual = r.to_json();
+        assert!(
+            usual.get("signatureScheme").is_none(),
+            "files of existing wallets keep their format"
+        );
+        assert_eq!(WalletRecord::from_json(&usual).unwrap(), r);
+
+        r.scheme = SignatureScheme::MlDsa65;
+        let text = r.to_json().to_json();
+        assert!(text.contains(r#""signatureScheme":"mldsa65""#));
+        assert_eq!(
+            WalletRecord::from_json(&json::parse(&text).unwrap()).unwrap(),
+            r
+        );
+        // A label the blockchain cannot have is not shown as if it were true.
+        for (from, to) in [
+            ("\"sui\"", "\"ethereum\""),
+            ("\"mldsa65\"", "\"secp256k1\""),
+            ("\"mldsa65\"", "\"unheard-of\""),
+            ("\"mldsa65\"", "7"),
+        ] {
+            let forged = json::parse(&text.replace(from, to)).unwrap();
+            assert!(WalletRecord::from_json(&forged).is_err(), "{to}");
+        }
     }
 
     #[test]

@@ -430,13 +430,23 @@ impl Transaction {
     }
 }
 
-/// Whether a message is built on a durable nonce: its first instruction advances a nonce
-/// account, and its "blockhash" is the nonce value rather than a recent blockhash.
-pub fn uses_durable_nonce(message: &Message, accounts: &[Pubkey]) -> bool {
-    message.instructions.first().is_some_and(|ix| {
-        message.program_id(ix, accounts) == Some(address::id(address::SYSTEM_PROGRAM))
-            && ix.data.get(..4) == Some(&[4, 0, 0, 0])
-    })
+/// The nonce account of a message built on a durable nonce: its first instruction advances that
+/// account, and its "blockhash" is the value stored there rather than a recent blockhash.
+pub fn durable_nonce_account(message: &Message, accounts: &[Pubkey]) -> Option<Pubkey> {
+    let ix = message.instructions.first()?;
+    let advances = message.program_id(ix, accounts) == Some(address::id(address::SYSTEM_PROGRAM))
+        && ix.data.get(..4) == Some(&[4, 0, 0, 0]);
+    let index = usize::from(*ix.accounts.first()?);
+    advances.then(|| accounts.get(index).copied()).flatten()
+}
+
+/// The value stored in an initialized nonce account: version (1, the only one that still works),
+/// state (1, initialized), authority, value, fee.
+pub fn parse_nonce_value(data: &[u8]) -> Option<[u8; 32]> {
+    if data.len() != 80 || data[..8] != [1, 0, 0, 0, 1, 0, 0, 0] {
+        return None;
+    }
+    data[40..72].try_into().ok()
 }
 
 /// Whether bytes could be a Solana transaction or message. Signing such bytes as a "message"
@@ -1092,9 +1102,25 @@ mod tests {
             [0u8; 32],
         )
         .unwrap();
-        assert!(uses_durable_nonce(&m, &m.account_keys));
+        assert_eq!(durable_nonce_account(&m, &m.account_keys), Some(key(5)));
         let plain = transfer_message(1);
-        assert!(!uses_durable_nonce(&plain, &plain.account_keys));
+        assert_eq!(durable_nonce_account(&plain, &plain.account_keys), None);
+    }
+
+    #[test]
+    fn nonce_values_are_read_from_initialized_accounts_only() {
+        let mut data = vec![1, 0, 0, 0, 1, 0, 0, 0];
+        data.extend_from_slice(&[7; 32]);
+        data.extend_from_slice(&[8; 32]);
+        data.extend_from_slice(&5000u64.to_le_bytes());
+        assert_eq!(parse_nonce_value(&data), Some([8; 32]));
+        assert_eq!(parse_nonce_value(&data[..79]), None);
+        for byte in [0, 4] {
+            let mut other = data.clone();
+            other[byte] = 0;
+            assert_eq!(parse_nonce_value(&other), None, "legacy or uninitialized");
+        }
+        assert_eq!(parse_nonce_value(&[]), None);
     }
 
     #[test]

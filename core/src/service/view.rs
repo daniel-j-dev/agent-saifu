@@ -1,6 +1,6 @@
 //! A read-only, password-free view of a wallet for apps that show balances.
 //!
-//! Unlocking a wallet once reveals its public facts: the address, the network it is bound to
+//! Unlocking a wallet once reveals its public facts: the address, the network it uses
 //! (Sui, Solana, Bitcoin) or the networks and tokens it uses (Ethereum). A `PublicView` keeps
 //! only those, never a key, so balances can be refreshed again without asking for the password.
 //! It is a library API for an app; no MCP tool exposes it, so an agent still needs the password
@@ -45,6 +45,16 @@ pub struct PublicView {
 impl PublicView {
     pub fn wallet(&self) -> &str {
         &self.wallet
+    }
+
+    /// The network of a Sui, Solana or Bitcoin wallet; Ethereum wallets use several.
+    pub fn network(&self) -> Option<&'static str> {
+        match &self.kind {
+            Kind::Ethereum { .. } => None,
+            Kind::Sui { network, .. } => Some(network.id()),
+            Kind::Solana { network, .. } => Some(network.id()),
+            Kind::Bitcoin { network, .. } => Some(network.id()),
+        }
     }
 
     /// The address as the wallet shows it.
@@ -117,6 +127,26 @@ impl WalletService {
             Kind::Bitcoin { network, address } => {
                 self.bitcoin_balances_of(wallet, &self.bitcoin_session_for(*network, address)?)
             }
+        }
+    }
+
+    /// The same answer as `list_sui_objects`, with no password and with the pictures objects
+    /// keep on-chain.
+    pub fn objects_of_view(
+        &self,
+        view: &PublicView,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Value, String> {
+        match &view.kind {
+            Kind::Sui { network, owner } => Self::sui_objects_of(
+                view.wallet.clone(),
+                &self.sui_session_for(*network, *owner)?,
+                limit,
+                cursor,
+                true,
+            ),
+            _ => Err("only Sui wallets hold objects".to_string()),
         }
     }
 }

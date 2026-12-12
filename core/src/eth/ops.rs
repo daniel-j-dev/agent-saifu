@@ -37,6 +37,33 @@ pub struct PreparedTx {
     pub from: Address,
     pub tx: UnsignedTx,
     pub gas_estimate: u64,
+    /// The wallet's native balance when the transaction was built.
+    pub balance: U256,
+}
+
+impl PreparedTx {
+    /// Raises the gas limit to `limit` if the wallet can still pay for it. Unused gas is not
+    /// charged, but a transaction whose highest cost exceeds the balance is rejected.
+    pub fn raise_gas_limit(&mut self, limit: u64) {
+        let roomier = UnsignedTx {
+            gas_limit: self.tx.gas_limit.max(limit),
+            ..self.tx.clone()
+        };
+        if roomier.max_cost().is_some_and(|c| c <= self.balance) {
+            self.tx = roomier;
+        }
+    }
+}
+
+/// A transfer of everything the wallet has of one asset.
+#[derive(Debug, Clone)]
+pub struct MaxTransfer {
+    pub intent: TxIntent,
+    pub symbol: String,
+    pub amount: U256,
+    pub decimals: u32,
+    /// For the native coin: the transaction whose fee the amount was reduced by.
+    pub native: Option<PreparedTx>,
 }
 
 pub fn num(n: u64) -> Value {
@@ -473,6 +500,167 @@ pub fn prepare_tx(
         from: *from,
         tx,
         gas_estimate: estimate,
+        balance,
+    })
+}
+
+/// What a rollup charges for publishing a transaction on its parent chain, on top of gas. The
+/// node demands that the balance covers it too. OP Stack chains (Base, Optimism, ...) and Scroll
+/// quote it in a contract; chains without that contract charge nothing extra. Half is added,
+/// because the fee follows the parent chain's prices.
+pub fn data_fee(rpc: &RpcClient<'_>, chain_id: u64, payload: &[u8]) -> Result<U256, String> {
+    const OP_STACK_ORACLE: &str = "0x420000000000000000000000000000000000000F";
+    const SCROLL_ORACLE: &str = "0x5300000000000000000000000000000000000002";
+    let oracle = match chain_id {
+        1 => return Ok(U256::ZERO),
+        534_352 => SCROLL_ORACLE,
+        _ => OP_STACK_ORACLE,
+    };
+    let request = CallRequest {
+        to: Some(parse_address(oracle)?),
+        data: abi::encode_call("getL1Fee(bytes)", &[hex::encode_prefixed(payload)])?,
+        ..Default::default()
+    };
+    let fee = match rpc.eth_call(&request) {
+        Ok(answer) if answer.is_empty() => return Ok(U256::ZERO),
+        Ok(answer) => abi::decode_uint256(&answer)?,
+        Err(RpcError::Node { .. }) => return Ok(U256::ZERO),
+        Err(e) => return Err(format!("cannot read the network's data fee: {e}")),
+    };
+    fee.div_rem_u64(2)
+        .and_then(|(half, _)| fee.checked_add(&half))
+        .ok_or_else(|| "the network's data fee is implausible".to_string())
+}
+
+/// What is left of `balance` after the highest fee `tx` can cost.
+pub fn after_fees(
+    rpc: &RpcClient<'_>,
+    network: &Network,
+    balance: &U256,
+    tx: &UnsignedTx,
+) -> Result<U256, String> {
+    let fee = tx
+        .fees
+        .max_gas_price()
+        .checked_mul_u64(tx.gas_limit)
+        .ok_or("transaction cost overflows")?
+        .checked_add(&data_fee(rpc, network.chain_id, &tx.unsigned_payload())?)
+        .ok_or("transaction cost overflows")?;
+    balance
+        .checked_sub(&fee)
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| {
+            format!(
+                "the wallet's {} {} does not cover the network fee of up to {} {}, so there is nothing left to send",
+                balance.format_units(NATIVE_DECIMALS),
+                network.currency_symbol,
+                fee.format_units(NATIVE_DECIMALS),
+                network.currency_symbol
+            )
+        })
+}
+
+/// Sends the whole native balance except the highest fee the transaction can cost.
+fn prepare_max_native(
+    rpc: &RpcClient<'_>,
+    network: &Network,
+    from: &Address,
+    to: &Address,
+    gas_limit_override: Option<u64>,
+) -> Result<PreparedTx, String> {
+    reconcile_pending(rpc, network, from)?;
+    let balance = rpc
+        .balance(from)
+        .map_err(|e| format!("cannot read balance: {e}"))?;
+    if balance.is_zero() {
+        return Err(format!("the wallet holds no {}", network.currency_symbol));
+    }
+    if gas_limit_override == Some(0) {
+        return Err("gas limit must be greater than zero".to_string());
+    }
+    let estimate_for = |value: U256| {
+        let intent = TxIntent {
+            to: *to,
+            value,
+            data: vec![],
+        };
+        rpc.estimate_gas(&call_request(from, &intent))
+            .map_err(|e| failure_message("transaction would fail", &e))
+    };
+    let limit_for = |estimate| gas_limit_override.unwrap_or_else(|| with_gas_buffer(estimate));
+    let mut estimate = estimate_for(U256::ONE)?;
+    let mut tx = UnsignedTx {
+        chain_id: network.chain_id,
+        nonce: rpc
+            .nonce(from)
+            .map_err(|e| format!("cannot read nonce: {e}"))?,
+        gas_limit: limit_for(estimate),
+        to: Some(*to),
+        value: balance,
+        data: vec![],
+        fees: rpc
+            .suggest_fees()
+            .map_err(|e| format!("cannot read fees: {e}"))?,
+    };
+    tx.value = after_fees(rpc, network, &balance, &tx)?;
+    // A contract that receives the coins may need more gas for the real amount.
+    estimate = estimate.max(estimate_for(tx.value)?);
+    if limit_for(estimate) > tx.gas_limit {
+        tx.gas_limit = limit_for(estimate);
+        tx.value = after_fees(rpc, network, &balance, &tx)?;
+    }
+    Ok(PreparedTx {
+        from: *from,
+        tx,
+        gas_estimate: estimate,
+        balance,
+    })
+}
+
+/// Builds the transfer of everything the wallet has of `asset` to `to`.
+pub fn max_transfer(
+    rpc: &RpcClient<'_>,
+    network: &Network,
+    from: &Address,
+    asset: &str,
+    to: &Address,
+    gas_limit_override: Option<u64>,
+) -> Result<MaxTransfer, String> {
+    nonzero_address(to)?;
+    if to == from {
+        return Err("'to' is this wallet's own address; there is nothing to send".to_string());
+    }
+    if is_native(asset) {
+        let prepared = prepare_max_native(rpc, network, from, to, gas_limit_override)?;
+        return Ok(MaxTransfer {
+            intent: TxIntent {
+                to: *to,
+                value: prepared.tx.value,
+                data: vec![],
+            },
+            symbol: network.currency_symbol.clone(),
+            amount: prepared.tx.value,
+            decimals: NATIVE_DECIMALS,
+            native: Some(prepared),
+        });
+    }
+    let contract = parse_address(asset)
+        .map_err(|e| format!("asset must be 'native' or a token contract address: {e}"))?;
+    let info = token_info(rpc, &contract)?;
+    let amount = token_balance(rpc, &contract, from)?;
+    if amount.is_zero() {
+        return Err(format!("the wallet holds no {}", info.symbol));
+    }
+    Ok(MaxTransfer {
+        intent: TxIntent {
+            to: contract,
+            value: U256::ZERO,
+            data: abi::erc20_transfer(to, &amount),
+        },
+        symbol: info.symbol,
+        amount,
+        decimals: info.decimals,
+        native: None,
     })
 }
 
@@ -700,6 +888,19 @@ pub fn simulate_report(
     from: &Address,
     intent: &TxIntent,
 ) -> Result<Value, String> {
+    simulate_report_for(http, rpc, network, from, intent, None)
+}
+
+/// `simulate_report` for a transaction that was already priced; its gas and fees are used, so
+/// that the report agrees with the amount they were deducted from.
+pub fn simulate_report_for(
+    http: &dyn HttpClient,
+    rpc: &RpcClient<'_>,
+    network: &Network,
+    from: &Address,
+    intent: &TxIntent,
+    priced: Option<&PreparedTx>,
+) -> Result<Value, String> {
     let request = call_request(from, intent);
     let outcome = rpc.eth_call(&request);
     let balance = rpc
@@ -737,14 +938,22 @@ pub fn simulate_report(
         }
         Err(e) => return Err(format!("simulation could not run: {e}")),
     }
+    let estimated = match priced {
+        Some(p) => Some(p.gas_estimate),
+        None => rpc.estimate_gas(&request).ok(),
+    };
     if outcome.is_ok()
-        && let Ok(estimate) = rpc.estimate_gas(&request)
+        && let Some(estimate) = estimated
     {
         {
-            let fees = rpc
-                .suggest_fees()
-                .map_err(|e| format!("cannot read fees: {e}"))?;
-            let gas_limit = with_gas_buffer(estimate);
+            let (fees, gas_limit) = match priced {
+                Some(p) => (p.tx.fees.clone(), p.tx.gas_limit),
+                None => (
+                    rpc.suggest_fees()
+                        .map_err(|e| format!("cannot read fees: {e}"))?,
+                    with_gas_buffer(estimate),
+                ),
+            };
             let max_fee = fees
                 .max_gas_price()
                 .checked_mul_u64(gas_limit)

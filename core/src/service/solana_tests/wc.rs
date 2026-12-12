@@ -352,6 +352,21 @@ fn sign_and_send_submits_and_answers_with_the_signature() {
 }
 
 #[test]
+fn a_dapp_cannot_use_a_durable_nonce_of_another_network() {
+    let mut w = wc();
+    w.connect();
+    w.f.world.borrow_mut().blockhash_valid = Some(false);
+    let params = tx_params(&super::signing::nonce_transfer([3; 32]));
+    w.request(60, CHAIN, "solana_signTransaction", &params);
+    for outcome in [w.review(60), w.approve(60)] {
+        let err = outcome.unwrap_err();
+        assert!(err.contains("another Solana network"), "{err}");
+    }
+    assert!(w.relay.take_published().is_empty());
+    assert_eq!(w.pending(), 1);
+}
+
+#[test]
 fn sign_all_signs_every_transaction_in_order() {
     let mut w = wc();
     w.connect();

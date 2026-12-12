@@ -20,14 +20,18 @@ use crate::eth::ops::{self, TxIntent, num};
 use crate::eth::rpc::{CallRequest, RpcClient};
 use crate::eth::swap::{self, ChainState, Expectation, Quote, Side, SwapRequest, SwapSettings};
 use crate::eth::tokens::{self, CustomToken};
+use crate::eth::tx::UnsignedTx;
 use crate::eth::u256::U256;
 use crate::eth::wallet::{VaultContents, validate_export_key, validate_password};
 use crate::http::HttpClient;
 use crate::json::Value;
+use crate::signature_scheme::SignatureScheme;
+use crate::solana::network::SolanaNetwork;
 use crate::solana::swap::SolanaSwapSettings;
 use crate::solana::wallet::SolanaVault;
 use crate::store::{Store, WalletRecord, validate_wallet_name, write_new_private_file};
 use crate::sui::cetus::CetusSettings;
+use crate::sui::network::SuiNetwork;
 use crate::sui::wallet::SuiVault;
 use crate::vault;
 use crate::walletconnect::manager::WcManager;
@@ -37,6 +41,7 @@ use crate::zip;
 mod bitcoin;
 #[cfg(test)]
 mod bitcoin_tests;
+mod network_choice;
 mod solana;
 mod solana_swap;
 #[cfg(test)]
@@ -116,6 +121,45 @@ pub struct BitcoinFee {
     pub confirmation_target: Option<u64>,
 }
 
+/// What a tool's `max` flag turns the amount into: as much as the wallet can send or sell.
+pub const MAX_AMOUNT: &str = "max";
+
+fn is_max(amount: &str) -> bool {
+    amount.trim().eq_ignore_ascii_case(MAX_AMOUNT)
+}
+
+/// What to tell the user before all of the coin that pays the network fees leaves the wallet.
+pub fn max_native_warning(chain: Blockchain, symbol: &str) -> String {
+    match chain {
+        Blockchain::Bitcoin => {
+            "this empties the wallet: all of its spendable bitcoin is sent".to_string()
+        }
+        _ => format!(
+            "this uses up the wallet's {symbol}, which also pays its network fees. Afterwards it will not have enough {symbol} for gas, so it cannot send or swap anything else until more {symbol} is added"
+        ),
+    }
+}
+
+/// Marks a report as being about a maximum amount, says what that amount is, and adds `warnings`
+/// to those it already has.
+fn with_max(report: Value, symbol: &str, amount: String, warnings: Vec<String>) -> Value {
+    let Value::Object(mut pairs) = report else {
+        return report;
+    };
+    let mut all: Vec<Value> = warnings.into_iter().map(Value::String).collect();
+    if let Some(Value::Array(known)) = pairs.iter().find(|(k, _)| k == "warnings").map(|p| &p.1) {
+        all.extend(known.iter().cloned());
+    }
+    pairs.retain(|(k, _)| !matches!(k.as_str(), "warnings" | "max" | "asset" | "amount"));
+    pairs.extend([
+        ("max".to_string(), Value::Bool(true)),
+        ("asset".to_string(), Value::str(symbol)),
+        ("amount".to_string(), Value::String(amount)),
+        ("warnings".to_string(), Value::Array(all)),
+    ]);
+    Value::Object(pairs)
+}
+
 pub struct WalletService {
     store: Store,
     pub(crate) journal: Journal,
@@ -124,6 +168,8 @@ pub struct WalletService {
     pub(crate) wc: RefCell<WcManager>,
     limiter: RefCell<AttemptLimiter>,
     iterations: u32,
+    /// The network a Sui or Solana wallet uses for the call being run; see `on_network`.
+    call_network: RefCell<Option<String>>,
     swap: SwapSettings,
     cetus: CetusSettings,
     solana_swap: SolanaSwapSettings,
@@ -152,6 +198,8 @@ pub struct SwapParams {
 struct PreparedSwap {
     owner: Address,
     receiver: Address,
+    /// Whether as much as possible is sold.
+    max: bool,
     from: Side,
     to: Side,
     request: SwapRequest,
@@ -244,6 +292,7 @@ impl WalletService {
             )))),
             limiter: RefCell::new(AttemptLimiter::default()),
             iterations: vault::DEFAULT_ITERATIONS,
+            call_network: RefCell::new(None),
             swap: SwapSettings::default(),
             cetus: CetusSettings::default(),
             solana_swap: SolanaSwapSettings::default(),
@@ -342,7 +391,19 @@ impl WalletService {
         if record.blockchain != Blockchain::Sui {
             return Err(Self::wrong_chain(&record, Blockchain::Sui));
         }
-        let contents = self.unseal_with(name, now, SuiVault::unseal(&record.vault, password))?;
+        let mut contents =
+            self.unseal_with(name, now, SuiVault::unseal(&record.vault, password))?;
+        if record.scheme != contents.scheme {
+            return Err(format!(
+                "the wallet file labels '{}' as {}, but its encrypted vault holds an {} key; the file was changed outside this wallet, so it is not used",
+                record.name,
+                record.scheme.id(),
+                contents.scheme.id()
+            ));
+        }
+        if let Some(network) = &*self.call_network.borrow() {
+            contents.network = SuiNetwork::parse(network)?;
+        }
         Ok((record, contents))
     }
 
@@ -356,7 +417,11 @@ impl WalletService {
         if record.blockchain != Blockchain::Solana {
             return Err(Self::wrong_chain(&record, Blockchain::Solana));
         }
-        let contents = self.unseal_with(name, now, SolanaVault::unseal(&record.vault, password))?;
+        let mut contents =
+            self.unseal_with(name, now, SolanaVault::unseal(&record.vault, password))?;
+        if let Some(network) = &*self.call_network.borrow() {
+            contents.network = SolanaNetwork::parse(network)?;
+        }
         Ok((record, contents))
     }
 
@@ -450,20 +515,37 @@ impl WalletService {
         password: &str,
         network: Option<&str>,
     ) -> Result<Value, String> {
+        self.create_wallet_with(blockchain, name, password, network, None)
+    }
+
+    /// `signature_scheme` applies to Sui wallets only: `mldsa65` (default), which is post-quantum,
+    /// or `ed25519`.
+    pub fn create_wallet_with(
+        &self,
+        blockchain: &str,
+        name: &str,
+        password: &str,
+        network: Option<&str>,
+        signature_scheme: Option<&str>,
+    ) -> Result<Value, String> {
         let chain = Blockchain::parse(blockchain)?;
         let name = validate_wallet_name(name)?;
         validate_password(password)?;
         Self::check_network_arg(chain, network)?;
+        let scheme = Self::scheme_arg(chain, signature_scheme)?;
         if self.store.exists(&name) {
             return Err(format!("a wallet named '{name}' already exists"));
         }
-        match chain {
+        let created = match chain {
             Blockchain::Ethereum => {
                 let contents = VaultContents::create_new()?;
                 self.store_new_wallet(chain, name, password, &contents, "created")
             }
             Blockchain::Sui => {
-                let contents = SuiVault::create_new(Self::sui_network_arg(network)?)?;
+                let contents = SuiVault::create_new(
+                    Self::sui_network_arg(network)?,
+                    scheme.unwrap_or(SignatureScheme::for_new_wallet(chain)),
+                )?;
                 self.sui_store_new(name, password, &contents, "created")
             }
             Blockchain::Solana => {
@@ -474,6 +556,33 @@ impl WalletService {
                 let contents = BitcoinVault::create_new(Self::bitcoin_network_arg(network)?)?;
                 self.bitcoin_store_new(name, password, &contents, "created")
             }
+        }?;
+        self.with_scheme(created)
+    }
+
+    /// Adds the stored wallet's signature scheme, and whether it is post-quantum, to an answer
+    /// that has its `name`.
+    fn with_scheme(&self, answer: Value) -> Result<Value, String> {
+        let name = answer
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let scheme = self.store.load(name)?.scheme;
+        Ok(merge(answer, scheme.fields()))
+    }
+
+    /// Only Sui wallets have a choice of signature scheme.
+    fn scheme_arg(
+        chain: Blockchain,
+        scheme: Option<&str>,
+    ) -> Result<Option<SignatureScheme>, String> {
+        match (chain, scheme) {
+            (_, None) => Ok(None),
+            (Blockchain::Sui, s) => Self::sui_scheme_arg(s),
+            (other, Some(_)) => Err(format!(
+                "'signature_scheme' applies to Sui wallets only; {} has no post-quantum signatures to choose",
+                other.display_name()
+            )),
         }
     }
 
@@ -497,6 +606,30 @@ impl WalletService {
         private_key: Option<&str>,
         network: Option<&str>,
     ) -> Result<Value, String> {
+        self.import_wallet_with(
+            blockchain,
+            name,
+            password,
+            seed_phrase,
+            private_key,
+            network,
+            None,
+        )
+    }
+
+    /// `signature_scheme` (Sui only) says which key a seed phrase or hex key stands for; the
+    /// default is `ed25519`. A `suiprivkey` names its own scheme.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_wallet_with(
+        &self,
+        blockchain: &str,
+        name: &str,
+        password: &str,
+        seed_phrase: Option<&str>,
+        private_key: Option<&str>,
+        network: Option<&str>,
+        signature_scheme: Option<&str>,
+    ) -> Result<Value, String> {
         self.import_checked(
             blockchain,
             name,
@@ -504,6 +637,7 @@ impl WalletService {
             seed_phrase,
             private_key,
             network,
+            signature_scheme,
             None,
         )
     }
@@ -518,7 +652,8 @@ impl WalletService {
         }
     }
 
-    /// `import_wallet_on`, optionally checking that the secret gives the `expected` address.
+    /// `import_wallet_with`, optionally checking that the secret gives the `expected` address.
+    #[allow(clippy::too_many_arguments)]
     fn import_checked(
         &self,
         blockchain: &str,
@@ -527,16 +662,18 @@ impl WalletService {
         seed_phrase: Option<&str>,
         private_key: Option<&str>,
         network: Option<&str>,
+        signature_scheme: Option<&str>,
         expected: Option<&str>,
     ) -> Result<Value, String> {
         let chain = Blockchain::parse(blockchain)?;
         let name = validate_wallet_name(name)?;
         validate_password(password)?;
         Self::check_network_arg(chain, network)?;
+        let scheme = Self::scheme_arg(chain, signature_scheme)?;
         if seed_phrase.is_some() == private_key.is_some() {
             return Err("provide exactly one of seed_phrase or private_key".to_string());
         }
-        match chain {
+        let imported = match chain {
             Blockchain::Ethereum => {
                 if private_key.is_some_and(|k| k.trim().starts_with("suiprivkey")) {
                     return Err(
@@ -557,8 +694,12 @@ impl WalletService {
             Blockchain::Sui => {
                 let sui_network = Self::sui_network_arg(network)?;
                 let contents = match (seed_phrase, private_key) {
-                    (Some(s), None) => SuiVault::from_mnemonic(s, sui_network)?,
-                    (None, Some(k)) => SuiVault::from_private_key(k, sui_network)?,
+                    (Some(s), None) => SuiVault::from_mnemonic(
+                        s,
+                        sui_network,
+                        scheme.unwrap_or(SignatureScheme::Ed25519),
+                    )?,
+                    (None, Some(k)) => SuiVault::from_private_key(k, sui_network, scheme)?,
                     _ => unreachable!("exactly one secret was checked above"),
                 };
                 Self::check_expected_address(expected, &contents.address()?.to_string())?;
@@ -593,7 +734,26 @@ impl WalletService {
                 }
                 self.bitcoin_store_new(name, password, &contents, "imported")
             }
+        }?;
+        let imported = self.with_scheme(imported)?;
+        // New wallets are post-quantum but phrases and hex keys are read as Ed25519, so say what
+        // was assumed. Other keys name their own scheme.
+        let unnamed = match private_key {
+            Some(key) => hex::strip_prefix(key.trim()).len() == 64,
+            None => true,
+        };
+        if chain == Blockchain::Sui && unnamed && scheme.is_none() {
+            return Ok(merge(
+                imported,
+                vec![(
+                    "scheme_note",
+                    Value::str(
+                        "Imported as a standard (Ed25519) wallet, which most existing Sui wallets are. If this is not the address you expected, the wallet may be post-quantum (as create_wallet makes them by default): import it again under another name with signature_scheme \"mldsa65\".",
+                    ),
+                )],
+            ));
         }
+        Ok(imported)
     }
 
     /// Only Sui, Solana and Bitcoin wallets take a `network`; a bad one is refused before
@@ -622,6 +782,7 @@ impl WalletService {
         let record = WalletRecord {
             name: name.clone(),
             blockchain: chain,
+            scheme: SignatureScheme::default_for(chain),
             vault: contents.seal(password, self.iterations)?,
         };
         self.store.create(&record)?;
@@ -640,11 +801,13 @@ impl WalletService {
             Value::Array(
                 wallets
                     .into_iter()
-                    .map(|(name, chain)| {
-                        Value::object(vec![
+                    .map(|(name, chain, scheme)| {
+                        let mut pairs = vec![
                             ("name", Value::String(name)),
                             ("blockchain", Value::str(chain.display_name())),
-                        ])
+                        ];
+                        pairs.extend(scheme.fields());
+                        Value::object(pairs)
                     })
                     .collect(),
             ),
@@ -680,6 +843,11 @@ impl WalletService {
     }
 
     pub fn get_address(&self, name: &str, password: &str) -> Result<Value, String> {
+        let answer = self.address_of(name, password)?;
+        self.with_scheme(answer)
+    }
+
+    fn address_of(&self, name: &str, password: &str) -> Result<Value, String> {
         match self.chain_of(name, password)? {
             Blockchain::Sui => return self.sui_address(name, password),
             Blockchain::Solana => return self.solana_address(name, password),
@@ -937,6 +1105,8 @@ impl WalletService {
             seed_phrase,
             private_key,
             field("network"),
+            // Exports of other blockchains may name their only scheme, which is not a choice.
+            field("scheme").filter(|_| blockchain == Blockchain::Sui.id()),
             field("address"),
         )?;
         let exported_as = field("name").unwrap_or_default();
@@ -1131,8 +1301,9 @@ impl WalletService {
         &self,
         rpc: &crate::eth::rpc::RpcClient<'_>,
         network: &Network,
+        owner: &Address,
         p: &IntentParams,
-    ) -> Result<TxIntent, String> {
+    ) -> Result<(TxIntent, Option<ops::MaxTransfer>), String> {
         let to = p.to.as_deref().ok_or("'to' is required")?;
         let to = parse_address(to).map_err(|e| format!("'to': {e}"))?;
         if let Some(asset) = &p.asset {
@@ -1143,7 +1314,11 @@ impl WalletService {
                 .amount
                 .as_deref()
                 .ok_or("'amount' is required together with 'asset'")?;
-            return ops::transfer_intent(rpc, network, asset, &to, amount).map(|t| t.0);
+            if is_max(amount) {
+                let max = ops::max_transfer(rpc, network, owner, asset, &to, None)?;
+                return Ok((max.intent.clone(), Some(max)));
+            }
+            return ops::transfer_intent(rpc, network, asset, &to, amount).map(|t| (t.0, None));
         }
         if p.amount.is_some() {
             return Err("'amount' requires 'asset'".to_string());
@@ -1158,7 +1333,20 @@ impl WalletService {
             Some(d) => parse_call_data(d)?,
             None => vec![],
         };
-        Ok(TxIntent { to, value, data })
+        Ok((TxIntent { to, value, data }, None))
+    }
+
+    fn with_eth_max(report: Value, max: &ops::MaxTransfer) -> Value {
+        let warnings = match max.native {
+            Some(_) => vec![max_native_warning(Blockchain::Ethereum, &max.symbol)],
+            None => vec![],
+        };
+        with_max(
+            report,
+            &max.symbol,
+            max.amount.format_units(max.decimals),
+            warnings,
+        )
     }
 
     pub fn send_asset(
@@ -1176,12 +1364,23 @@ impl WalletService {
         let owner = contents.address()?;
         let to = parse_address(to).map_err(|e| format!("'to': {e}"))?;
         let rpc = ops::connect_for_send(&*self.http, &network, &self.journal)?;
-        let (intent, symbol, raw, decimals) =
-            ops::transfer_intent(&rpc, &network, asset, &to, amount)?;
-        let prepared = ops::prepare_tx(&rpc, &network, &owner, &intent, gas_limit)?;
+        let max = match is_max(amount) {
+            true => Some(ops::max_transfer(
+                &rpc, &network, &owner, asset, &to, gas_limit,
+            )?),
+            false => None,
+        };
+        let (intent, symbol, raw, decimals) = match &max {
+            Some(m) => (m.intent.clone(), m.symbol.clone(), m.amount, m.decimals),
+            None => ops::transfer_intent(&rpc, &network, asset, &to, amount)?,
+        };
+        let prepared = match max.as_ref().and_then(|m| m.native.clone()) {
+            Some(priced) => priced,
+            None => ops::prepare_tx(&rpc, &network, &owner, &intent, gas_limit)?,
+        };
         let key = contents.private_key_array()?;
         let sent = ops::sign_and_maybe_send(&rpc, &network, &prepared, &key.0, true)?;
-        Ok(merge(
+        let report = merge(
             sent,
             vec![
                 ("wallet", Value::String(record.name)),
@@ -1190,7 +1389,11 @@ impl WalletService {
                 ("asset", Value::String(symbol)),
                 ("amount", Value::String(raw.format_units(decimals))),
             ],
-        ))
+        );
+        Ok(match &max {
+            Some(m) => Self::with_eth_max(report, m),
+            None => report,
+        })
     }
 
     pub fn sign_contract_transaction(
@@ -1205,8 +1408,11 @@ impl WalletService {
         let (record, contents) = self.unlock(name, password)?;
         let network = Self::network_of(&contents, chain_id)?;
         let owner = contents.address()?;
+        if params.amount.as_deref().is_some_and(is_max) {
+            return Err("to send everything use send_asset with max".to_string());
+        }
         let rpc = ops::connect_for_send(&*self.http, &network, &self.journal)?;
-        let intent = self.resolve_intent(&rpc, &network, params)?;
+        let (intent, _) = self.resolve_intent(&rpc, &network, &owner, params)?;
         let prepared = ops::prepare_tx(&rpc, &network, &owner, &intent, gas_limit)?;
         let key = contents.private_key_array()?;
         let out = ops::sign_and_maybe_send(&rpc, &network, &prepared, &key.0, broadcast)?;
@@ -1240,8 +1446,12 @@ impl WalletService {
         let network = Self::network_of(&contents, chain_id)?;
         let owner = contents.address()?;
         let rpc = ops::connect(&*self.http, &network)?;
-        let intent = self.resolve_intent(&rpc, &network, params)?;
-        ops::estimate_report(&*self.http, &rpc, &network, &owner, &intent)
+        let (intent, max) = self.resolve_intent(&rpc, &network, &owner, params)?;
+        let report = ops::estimate_report(&*self.http, &rpc, &network, &owner, &intent)?;
+        Ok(match &max {
+            Some(m) => Self::with_eth_max(report, m),
+            None => report,
+        })
     }
 
     pub fn simulate_transaction(
@@ -1255,8 +1465,14 @@ impl WalletService {
         let network = Self::network_of(&contents, chain_id)?;
         let owner = contents.address()?;
         let rpc = ops::connect(&*self.http, &network)?;
-        let intent = self.resolve_intent(&rpc, &network, params)?;
-        ops::simulate_report(&*self.http, &rpc, &network, &owner, &intent)
+        let (intent, max) = self.resolve_intent(&rpc, &network, &owner, params)?;
+        let priced = max.as_ref().and_then(|m| m.native.as_ref());
+        let report =
+            ops::simulate_report_for(&*self.http, &rpc, &network, &owner, &intent, priced)?;
+        Ok(match &max {
+            Some(m) => Self::with_eth_max(report, m),
+            None => report,
+        })
     }
 
     pub fn read_contract(
@@ -1471,11 +1687,6 @@ impl WalletService {
         if from.token == to.token {
             return Err("from_token and to_token are the same token".to_string());
         }
-        let amount =
-            U256::parse_units(&p.amount, from.decimals).map_err(|e| format!("'amount': {e}"))?;
-        if amount.is_zero() {
-            return Err("amount must be greater than zero".to_string());
-        }
         let min_receive = match &p.min_receive {
             Some(m) => {
                 Some(U256::parse_units(m, to.decimals).map_err(|e| format!("'min_receive': {e}"))?)
@@ -1485,20 +1696,32 @@ impl WalletService {
         let gas_price = rpc
             .gas_price()
             .map_err(|e| format!("cannot read the gas price: {e}"))?;
+        let mut request = SwapRequest {
+            chain_id: network.chain_id,
+            in_token: from.token,
+            out_token: to.token,
+            amount: U256::ZERO,
+            gas_price,
+            // The API insists on a slippage value, so the default is always sent.
+            slippage_bps: Some(slippage_bps.unwrap_or(swap::DEFAULT_SLIPPAGE_BPS)),
+            sender: owner,
+            receiver,
+        };
+        let max = is_max(&p.amount);
+        let amount = if max {
+            self.max_swap_amount(rpc, &from, &mut request)?
+        } else {
+            U256::parse_units(&p.amount, from.decimals).map_err(|e| format!("'amount': {e}"))?
+        };
+        if amount.is_zero() {
+            return Err("amount must be greater than zero".to_string());
+        }
+        request.amount = amount;
         Ok(PreparedSwap {
             owner,
             receiver,
-            request: SwapRequest {
-                chain_id: network.chain_id,
-                in_token: from.token,
-                out_token: to.token,
-                amount,
-                gas_price,
-                // The API insists on a slippage value, so the default is always sent.
-                slippage_bps: Some(slippage_bps.unwrap_or(swap::DEFAULT_SLIPPAGE_BPS)),
-                sender: owner,
-                receiver,
-            },
+            max,
+            request,
             expect: Expectation {
                 chain_id: network.chain_id,
                 in_token: from.token,
@@ -1516,6 +1739,60 @@ impl WalletService {
             from,
             to,
         })
+    }
+
+    /// The most of `from` that can be sold: the whole token balance, or the native balance less
+    /// what the swap's gas may cost. That depends on the route, so a quote for the whole balance is
+    /// asked for first and twice its gas is kept back.
+    fn max_swap_amount(
+        &self,
+        rpc: &RpcClient<'_>,
+        from: &Side,
+        request: &mut SwapRequest,
+    ) -> Result<U256, String> {
+        const LEAST_SWAP_GAS: u64 = 200_000;
+        let owner = request.sender;
+        let balance = if from.native {
+            rpc.balance(&owner)
+                .map_err(|e| format!("cannot read balance: {e}"))?
+        } else {
+            ops::token_balance(rpc, &from.token, &owner)
+                .map_err(|e| format!("cannot read the {} balance: {e}", from.symbol))?
+        };
+        if balance.is_zero() {
+            return Err(format!("the wallet holds no {}", from.symbol));
+        }
+        if !from.native {
+            return Ok(balance);
+        }
+        request.amount = balance;
+        let url = swap::swap_url(&self.swap.base_url, request, self.swap.fee.as_ref());
+        let probe = swap::parse_swap(&swap::fetch(&*self.http, &url)?)?;
+        let gas = probe.estimated_gas.unwrap_or(0).max(LEAST_SWAP_GAS);
+        let tx = UnsignedTx {
+            chain_id: request.chain_id,
+            nonce: u64::from(u32::MAX),
+            gas_limit: gas.saturating_mul(2),
+            to: Some(swap::router_for_chain(request.chain_id)),
+            value: balance,
+            data: probe.transaction.map(|t| t.data).unwrap_or_default(),
+            fees: rpc
+                .suggest_fees()
+                .map_err(|e| format!("cannot read fees: {e}"))?,
+        };
+        ops::after_fees(rpc, &from.network, &balance, &tx)
+    }
+
+    fn with_swap_max(report: Value, prep: &PreparedSwap) -> Value {
+        if !prep.max {
+            return report;
+        }
+        let warnings = match prep.from.native {
+            true => vec![max_native_warning(Blockchain::Ethereum, &prep.from.symbol)],
+            false => vec![],
+        };
+        let amount = prep.request.amount.format_units(prep.from.decimals);
+        with_max(report, &prep.from.symbol, amount, warnings)
     }
 
     /// Validates the chain choice and returns the network to swap on.
@@ -1601,7 +1878,10 @@ impl WalletService {
             &prep.request.gas_price,
             &state,
         );
-        Ok(merge(report, vec![("wallet", Value::String(record.name))]))
+        Ok(merge(
+            Self::with_swap_max(report, &prep),
+            vec![("wallet", Value::String(record.name))],
+        ))
     }
 
     fn wait_for_success(&self, rpc: &RpcClient<'_>, hash: &[u8; 32]) -> Result<(), String> {
@@ -1701,8 +1981,7 @@ impl WalletService {
         };
         let mut prepared = ops::prepare_tx(&rpc, &network, &prep.owner, &intent, None)?;
         // OpenOcean advises 1.25x to 2.5x of the estimate for aggregator swaps.
-        let roomy = prepared.gas_estimate.saturating_mul(3) / 2;
-        prepared.tx.gas_limit = prepared.tx.gas_limit.max(roomy);
+        prepared.raise_gas_limit(prepared.gas_estimate.saturating_mul(3) / 2);
         let sent = ops::sign_and_maybe_send(&rpc, &network, &prepared, &key.0, true)?;
 
         let report = without_key(
@@ -1719,7 +1998,7 @@ impl WalletService {
             "note",
         );
         Ok(merge(
-            report,
+            Self::with_swap_max(report, &prep),
             vec![
                 ("wallet", Value::String(record.name)),
                 ("status", Value::str("submitted")),
@@ -2693,6 +2972,88 @@ mod tests {
     }
 
     #[test]
+    fn sending_the_maximum_keeps_only_the_highest_fee() {
+        let to = to_checksum(&[0x22; 20]);
+        let params = IntentParams {
+            to: Some(to.clone()),
+            asset: Some("native".to_string()),
+            amount: Some("max".to_string()),
+            ..IntentParams::default()
+        };
+        // 1 ETH less 21,000 gas at 3 gwei; on Base also one and a half times the data fee.
+        let data_fee = word(1_000_000_000_000);
+        for (chain, hex_id, amount) in [(1, "0x1", "0.999937"), (8453, "0x2105", "0.9999355")] {
+            let f = fixture_with(
+                RouterMock::new()
+                    .rpc("eth_chainId", &format!("\"{hex_id}\""))
+                    .rpc("eth_call", &data_fee)
+                    .rpc(
+                        "eth_sendRawTransaction",
+                        &format!("\"0x{}\"", "ab".repeat(32)),
+                    )
+                    .rpc("eth_getBalance", "\"0xde0b6b3a7640000\"")
+                    .rpc("eth_getTransactionCount", "\"0x5\"")
+                    .rpc(
+                        "eth_getBlockByNumber",
+                        r#"{"baseFeePerGas":"0x3b9aca00","timestamp":"0x65"}"#,
+                    )
+                    .rpc("eth_maxPriorityFeePerGas", "\"0x3b9aca00\"")
+                    .rpc("eth_estimateGas", "\"0x5208\""),
+            );
+            create(&f, "w");
+            if chain != 1 {
+                f.service.add_network("w", PW, base_network()).unwrap();
+            }
+            let dry = f
+                .service
+                .simulate_transaction("w", PW, chain, &params)
+                .unwrap();
+            assert_eq!(dry.get("sufficient_funds"), Some(&Value::Bool(true)));
+            let sent = f
+                .service
+                .send_asset("w", PW, chain, "native", &to, "max", None)
+                .unwrap();
+            for v in [&dry, &sent] {
+                assert_eq!(str_field(v, "amount"), amount);
+                assert_eq!(v.get("max"), Some(&Value::Bool(true)));
+                let warnings = v.get("warnings").unwrap().to_json();
+                assert!(warnings.contains("enough ETH for gas"), "{warnings}");
+            }
+            let own = str_field(&f.service.get_address("w", PW).unwrap(), "address").to_string();
+            let to_self = f
+                .service
+                .send_asset("w", PW, chain, "native", &own, "max", None);
+            assert!(to_self.unwrap_err().contains("own address"));
+            let signed = f
+                .service
+                .sign_contract_transaction("w", PW, chain, &params, None, false);
+            assert!(signed.unwrap_err().contains("send_asset"));
+        }
+    }
+
+    #[test]
+    fn a_balance_below_the_fee_leaves_nothing_to_send() {
+        let f = fixture_with(
+            RouterMock::new()
+                .rpc("eth_chainId", "\"0x1\"")
+                .rpc("eth_getBalance", "\"0x3039\"")
+                .rpc("eth_getTransactionCount", "\"0x5\"")
+                .rpc(
+                    "eth_getBlockByNumber",
+                    r#"{"baseFeePerGas":"0x3b9aca00","timestamp":"0x65"}"#,
+                )
+                .rpc("eth_maxPriorityFeePerGas", "\"0x3b9aca00\"")
+                .rpc("eth_estimateGas", "\"0x5208\""),
+        );
+        create(&f, "w");
+        let err = f
+            .service
+            .send_asset("w", PW, 1, "native", &to_checksum(&[0x22; 20]), "max", None)
+            .unwrap_err();
+        assert!(err.contains("nothing left to send"), "{err}");
+    }
+
+    #[test]
     fn adding_a_network_does_not_change_keys() {
         let f = l2_fixture();
         let before = create(&f, "w");
@@ -3340,6 +3701,40 @@ mod swap_tests {
             q.get("fees").unwrap().get("service_fee"),
             Some(&Value::Null)
         );
+    }
+
+    #[test]
+    fn selling_all_of_the_native_coin_keeps_gas_for_the_route() {
+        let f = setup(&Oo::eth_to_usdc(), true);
+        let mut p = params();
+        p.from_token = "native".into();
+        p.to_token = usdc();
+        p.amount = "max".into();
+        let q = f.service.get_swap_quote("w", PW, &p).unwrap();
+        // Twice the route's gas (at least 200,000), at 3 gwei, is kept of 1 ETH.
+        assert_eq!(text(&q, &["from", "amount"]), Some("0.9988"));
+        assert_eq!(text(&q, &["amount"]), Some("0.9988"));
+        assert!(
+            q.get("warnings")
+                .unwrap()
+                .to_json()
+                .contains("enough ETH for gas")
+        );
+        let asked = oo_requests(&f);
+        assert_eq!(asked.len(), 2);
+        assert!(asked[0].contains("amountDecimals=1000000000000000000"));
+        assert!(asked[1].contains("amountDecimals=998800000000000000"));
+    }
+
+    #[test]
+    fn selling_all_of_a_token_sells_its_balance() {
+        let f = setup(&Oo::usdc_to_eth(), true);
+        let mut p = params();
+        p.amount = "max".into();
+        let q = f.service.get_swap_quote("w", PW, &p).unwrap();
+        assert_eq!(text(&q, &["from", "amount"]), text(&q, &["amount"]));
+        assert_eq!(oo_requests(&f).len(), 1, "no gas has to be kept back");
+        assert!(!q.get("warnings").unwrap().to_json().contains("for gas"));
     }
 
     #[test]

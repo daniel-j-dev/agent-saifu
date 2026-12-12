@@ -1,12 +1,16 @@
-//! Networks, tracked tokens and token approvals (Ethereum wallets).
+//! Networks (every blockchain), tracked tokens and token approvals (Ethereum wallets).
 
 use agent_saifu_core::blockchain::Blockchain;
 use agent_saifu_core::json::Value;
 use dioxus::prelude::*;
 
 use crate::backend::Args;
-use crate::fmt::{parse_chain_id, short_address, trim_amount};
-use crate::model::{Asset, text};
+use crate::fmt::{
+    can_switch_network, is_test_network, network_choices, parse_chain_id, short_address,
+    trim_amount,
+};
+use crate::images::TokenIcon;
+use crate::model::{Asset, WalletInfo, text};
 use crate::state::{ActivityKind, AppState, Sheet};
 use crate::widgets::*;
 
@@ -58,6 +62,9 @@ pub fn NetworksSheet() -> Element {
     let Some(wallet) = state.current() else {
         return rsx! {};
     };
+    if can_switch_network(wallet.chain) {
+        return rsx! { SwitchNetwork { wallet } };
+    }
     if wallet.chain != Blockchain::Ethereum {
         let name = wallet.chain.display_name();
         return rsx! {
@@ -68,6 +75,81 @@ pub fn NetworksSheet() -> Element {
         };
     }
     rsx! { EvmNetworks { wallet: wallet.name } }
+}
+
+/// Mainnet, testnet or devnet for a Sui or Solana wallet, saved in the wallet itself.
+#[component]
+fn SwitchNetwork(wallet: WalletInfo) -> Element {
+    let state = use_context::<AppState>();
+    let password = use_secret();
+    let task = use_task();
+    let mut picked = use_signal(|| None::<&'static str>);
+    let current = state.call_network(&wallet);
+    let chain_name = wallet.chain.display_name();
+    let choice = *picked.read();
+    // Until the wallet was unlocked its network is not known, so any choice may be a change.
+    let target = choice.filter(|c| *c != current);
+    let label = target.map(|t| crate::fmt::network_label(wallet.chain, t).to_string());
+    let busy = task.read().is_busy();
+    let done = task.read().answer().is_some();
+    use_effect(use_reactive!(|done| {
+        if done {
+            wipe(password);
+            state.close();
+        }
+    }));
+    let submit = {
+        let wallet = wallet.clone();
+        move |_| {
+            let Some(target) = target else {
+                return state.toast("Choose another network first.");
+            };
+            if password.read().is_empty() {
+                return state.toast("Enter the wallet password.");
+            }
+            state.switch_network(&wallet, target, &password.read(), task);
+        }
+    };
+    rsx! {
+        SheetFrame { title: "Network",
+            p { class: "sub gap", "{wallet.name} has the same address and keys on every {chain_name} network. Its coins and history are separate on each." }
+            div { role: "radiogroup", aria_label: "Network",
+                for (id , name) in network_choices(wallet.chain).iter().copied() {
+                    {
+                        let chosen = choice.unwrap_or(&current) == id;
+                        rsx! {
+                            button {
+                                key: "{id}",
+                                class: if chosen { "wallet-option selected" } else { "wallet-option" },
+                                role: "radio",
+                                aria_checked: "{chosen}",
+                                disabled: busy,
+                                onclick: move |_| picked.set(Some(id)),
+                                span { class: "grow",
+                                    strong { "{name}" }
+                                    span { class: "sub",
+                                        if is_test_network(id) { "For testing. Coins have no value." } else { "Real coins with real value." }
+                                    }
+                                }
+                                if current == id {
+                                    span { class: "badge", "Current" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(label) = label {
+                if target == Some("mainnet") {
+                    Notice { warn: true, "On mainnet, payments spend real funds." }
+                }
+                Notice { "Agents using this wallet will also use {label} unless they name another network." }
+                PasswordField { value: password }
+                TaskStatus { task, label: "Switching network…" }
+                button { class: "primary", disabled: busy, onclick: submit, "Switch to {label}" }
+            }
+        }
+    }
 }
 
 fn load_networks(wallet: &str, password: Signal<String>, task: Signal<Task>) {
@@ -322,7 +404,7 @@ pub fn TokensSheet() -> Element {
                         let contract_id = token.asset.clone();
                         rsx! {
                             div { class: "list-link static",
-                                Coin { symbol: token.symbol.clone() }
+                                TokenIcon { symbol: token.symbol.clone(), token: token.asset.clone(), chain_id: token.chain_id }
                                 span { class: "grow",
                                     strong { "{token.symbol}" }
                                     span { class: "sub", "{trim_amount(&token.balance, 6)} · {short_address(&token.asset)}" }

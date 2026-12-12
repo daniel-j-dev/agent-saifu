@@ -38,6 +38,8 @@ pub fn strings(value: &Value, key: &str) -> Vec<String> {
 pub struct WalletInfo {
     pub name: String,
     pub chain: Blockchain,
+    /// Whether the wallet's signatures resist quantum computers. Known while it is locked.
+    pub post_quantum: bool,
 }
 
 pub fn parse_wallets(value: &Value) -> Vec<WalletInfo> {
@@ -47,6 +49,8 @@ pub fn parse_wallets(value: &Value) -> Vec<WalletInfo> {
             Some(WalletInfo {
                 name: text(w, "name"),
                 chain: Blockchain::parse(&text(w, "blockchain")).ok()?,
+                // Never claimed unless the wallet says so.
+                post_quantum: w.get("post_quantum").and_then(Value::as_bool) == Some(true),
             })
         })
         .collect()
@@ -75,6 +79,8 @@ impl Asset {
 pub struct Snapshot {
     pub wallet: String,
     pub address: String,
+    /// The network of a Sui, Solana or Bitcoin wallet, e.g. `testnet`; empty for Ethereum.
+    pub network: String,
     pub assets: Vec<Asset>,
     /// Set when the wallet unlocked but the network could not be read.
     pub error: Option<String>,
@@ -149,8 +155,81 @@ pub fn parse_balances(wallet: &str, value: &Value) -> Snapshot {
     Snapshot {
         wallet: wallet.to_string(),
         address: text(value, "address"),
+        network: top_network,
         assets,
         error: opt_text(value, "refresh_error"),
+    }
+}
+
+/// One object of a Sui wallet (an NFT, a name, a capability, …).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SuiObject {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub type_repr: String,
+    /// The type without its package, e.g. `suins_registration::SuinsRegistration`.
+    pub kind: String,
+    pub image: Option<String>,
+    pub transferable: bool,
+    pub kiosk: Option<String>,
+    pub explorer_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObjectList {
+    pub wallet: String,
+    pub objects: Vec<SuiObject>,
+    pub next_cursor: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+impl ObjectList {
+    /// Adds the next page. Objects that moved between the two reads are not shown twice.
+    pub fn append(&mut self, page: ObjectList) {
+        for object in page.objects {
+            if !self.objects.iter().any(|o| o.id == object.id) {
+                self.objects.push(object);
+            }
+        }
+        self.next_cursor = page.next_cursor;
+        self.warnings.extend(page.warnings);
+    }
+}
+
+fn object_kind(type_repr: &str) -> String {
+    let outer = type_repr.split('<').next().unwrap_or(type_repr);
+    outer
+        .split_once("::")
+        .map_or(outer, |(_, rest)| rest)
+        .to_string()
+}
+
+/// Objects with a picture come first within each page.
+pub fn parse_objects(wallet: &str, value: &Value) -> ObjectList {
+    let mut objects: Vec<SuiObject> = list(value, "objects")
+        .iter()
+        .map(|o| {
+            let type_repr = text(o, "type");
+            SuiObject {
+                id: text(o, "object_id"),
+                name: text(o, "name"),
+                description: text(o, "description"),
+                kind: object_kind(&type_repr),
+                type_repr,
+                image: opt_text(o, "image_url"),
+                transferable: o.get("transferable").and_then(Value::as_bool) == Some(true),
+                kiosk: opt_text(o, "kiosk_id"),
+                explorer_url: text(o, "explorer_url"),
+            }
+        })
+        .collect();
+    objects.sort_by_key(|o| o.image.is_none());
+    ObjectList {
+        wallet: wallet.to_string(),
+        objects,
+        next_cursor: opt_text(value, "next_cursor"),
+        warnings: strings(value, "warnings"),
     }
 }
 
@@ -258,6 +337,15 @@ impl WcRequest {
             _ => "native coin",
         };
         Some(format!("{} {unit}", crate::fmt::trim_amount(&v, 8)))
+    }
+
+    /// The Sui or Solana network the request is for; empty for Ethereum, which has a chain ID.
+    /// The connection keeps its network even after the wallet switched to another.
+    pub fn named_network(&self) -> &str {
+        match self.chain_id {
+            Some(_) => "",
+            None => &self.chain,
+        }
     }
 
     pub fn is_transaction(&self) -> bool {
@@ -485,6 +573,41 @@ mod tests {
     }
 
     #[test]
+    fn objects_show_pictures_first_and_pages_join_without_repeats() {
+        let page = |objects: &str, cursor: &str| {
+            let text = format!(r#"{{"objects":[{objects}],"next_cursor":{cursor}}}"#);
+            parse_objects("w", &agent_saifu_core::json::parse(&text).unwrap())
+        };
+        let cap = r#"{"object_id":"0x1","name":"AdminCap","type":"0x5::shop::AdminCap<0x2::sui::SUI>","transferable":true}"#;
+        let nft = r#"{"object_id":"0x2","name":"Walrus","type":"0x5::walrus::Nft","image_url":"https://a.io/w.png","kiosk_id":"0x9"}"#;
+        let mut list = page(&format!("{cap},{nft}"), r#""c2""#);
+        assert_eq!(list.objects[0].name, "Walrus");
+        assert_eq!(list.objects[0].kiosk.as_deref(), Some("0x9"));
+        assert!(!list.objects[0].transferable);
+        assert_eq!(list.objects[1].kind, "shop::AdminCap");
+        assert_eq!(list.objects[1].image, None);
+        assert_eq!(list.next_cursor.as_deref(), Some("c2"));
+        list.append(page(
+            &format!("{nft},{}", cap.replace("0x1", "0x3")),
+            "null",
+        ));
+        let ids: Vec<&str> = list.objects.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, ["0x2", "0x1", "0x3"]);
+        assert_eq!(list.next_cursor, None);
+    }
+
+    #[test]
+    fn only_wallets_reported_as_post_quantum_are_shown_as_such() {
+        let v = json(
+            r#"{"wallets":[{"name":"A","blockchain":"Sui","signature_scheme":"mldsa65","post_quantum":true},
+            {"name":"B","blockchain":"Sui","signature_scheme":"ed25519","post_quantum":false},
+            {"name":"C","blockchain":"Sui"},{"name":"D","blockchain":"Sui","post_quantum":"true"}]}"#,
+        );
+        let flags: Vec<bool> = parse_wallets(&v).iter().map(|w| w.post_quantum).collect();
+        assert_eq!(flags, [true, false, false, false]);
+    }
+
+    #[test]
     fn parses_ethereum_balances_across_networks() {
         let v = json(
             r#"{"address":"0xabc","networks":[{"chain_id":1,"network":"Ethereum Mainnet","assets":[
@@ -552,6 +675,9 @@ mod tests {
         assert_eq!(r[2].title(), "Share account");
         assert_eq!(r[2].chain, "sui:mainnet");
         assert_eq!(r[2].chain_id, None);
+        assert_eq!(r[0].named_network(), "");
+        assert_eq!(r[2].named_network(), r[2].chain);
+        assert!(!r[2].chain.is_empty());
     }
 
     #[test]

@@ -447,7 +447,7 @@ fn create_returns_the_address_and_network_but_no_secrets() {
 }
 
 #[test]
-fn wallets_can_be_bound_to_devnet_or_testnet_and_networks_are_validated() {
+fn wallets_can_start_on_devnet_or_testnet_and_networks_are_validated() {
     let f = build(world());
     for (name, network) in [("d", "devnet"), ("t", "testnet"), ("m", "mainnet-beta")] {
         let v = f
@@ -657,6 +657,50 @@ fn the_node_must_serve_the_wallets_cluster() {
     let err = f.service.solana_balances("w", PW).unwrap_err();
     assert!(err.contains("does not serve Solana mainnet-beta"), "{err}");
     assert_eq!(f.mock.methods(), ["getGenesisHash"]);
+}
+
+#[test]
+fn switching_the_cluster_is_saved_and_keeps_the_address() {
+    let f = build_with(world(), SendMode::Accept, DEVNET_GENESIS, |s| s, |m| m);
+    import(&f);
+    let out = f.service.switch_network("w", PW, "devnet").unwrap();
+    assert_eq!(text(&out, &["previous_network"]), "mainnet");
+    assert_eq!(text(&out, &["network"]), "devnet");
+    let v = f.service.solana_balances("w", PW).unwrap();
+    assert_eq!(text(&v, &["network", "name"]), "devnet");
+    assert_eq!(text(&v, &["address"]), owner_text());
+    let networks = f.service.view_networks("w", PW).unwrap();
+    let marked: Vec<_> = items(&networks, &["networks"])
+        .iter()
+        .filter(|n| field(n, &["current"]) == &Value::Bool(true))
+        .map(|n| text(n, &["name"]).to_string())
+        .collect();
+    assert_eq!(marked, ["devnet"]);
+    let err = f.service.switch_network("w", PW, "localnet").unwrap_err();
+    assert!(err.contains("unsupported Solana network"), "{err}");
+    // Back on mainnet, the devnet node is refused and nothing can be sent through it.
+    f.service.switch_network("w", PW, "mainnet-beta").unwrap();
+    let err = f
+        .service
+        .solana_send_asset("w", PW, "native", &key_text(7), "1")
+        .unwrap_err();
+    assert!(err.contains("does not serve Solana mainnet-beta"), "{err}");
+    assert!(f.world.borrow().sent.is_empty());
+}
+
+#[test]
+fn a_cluster_named_for_one_call_is_not_remembered() {
+    let f = build_with(world(), SendMode::Accept, DEVNET_GENESIS, |s| s, |m| m);
+    import(&f);
+    let sent = f
+        .service
+        .on_network("w", PW, "devnet", |s| {
+            s.solana_send_asset("w", PW, "native", &key_text(7), "1")
+        })
+        .unwrap();
+    assert_eq!(text(&sent, &["network"]), "devnet");
+    assert_eq!(f.world.borrow().sent.len(), 1);
+    assert!(f.service.solana_balances("w", PW).is_err());
 }
 
 #[test]
@@ -1215,4 +1259,76 @@ fn passwords_never_appear_in_any_output_or_error() {
     for out in outputs {
         assert!(!out.contains(secret) && !out.contains("x-wrong-password"));
     }
+}
+
+// ---- sending everything -------------------------------------------------------------------------
+
+#[test]
+fn sending_all_sol_leaves_exactly_nothing() {
+    for (priority, fee) in [(None, 5_002), (Some("0"), 5_000), (Some("0.0001"), 105_000)] {
+        let f = funded();
+        pay(&f, 5_000_000_000 - fee, fee);
+        let params = IntentParams {
+            to: Some(key_text(2)),
+            asset: Some("native".to_string()),
+            amount: Some("max".to_string()),
+            priority_fee: priority.map(str::to_string),
+            ..IntentParams::default()
+        };
+        let amount = crate::solana::tokens::format_sol(5_000_000_000 - fee);
+        let dry = f
+            .service
+            .solana_simulate_transaction("w", PW, &params)
+            .unwrap();
+        let sent = f
+            .service
+            .solana_send_asset_with_priority("w", PW, "native", &key_text(2), "max", priority)
+            .unwrap();
+        for v in [&dry, &sent] {
+            assert_eq!(text(v, &["amount"]), amount);
+            assert!(
+                field(v, &["warnings"])
+                    .to_json()
+                    .contains("enough SOL for gas")
+            );
+        }
+        let t = submitted(&f);
+        assert_signed_by_wallet(&t);
+        assert_eq!(tx::fee_estimate(&t.message, &t.message.account_keys), fee);
+        let moved = Op::SolTransfer {
+            from: owner(),
+            to: key(2),
+            lamports: 5_000_000_000 - fee,
+        };
+        assert_eq!(ops_of(&t).last(), Some(&moved));
+    }
+}
+
+#[test]
+fn a_balance_below_the_fee_cannot_be_sent() {
+    for balance in [0, 5_000, 5_001] {
+        let f = funded();
+        f.world
+            .borrow_mut()
+            .accounts
+            .insert(owner(), system_account(balance));
+        let err = f
+            .service
+            .solana_send_asset("w", PW, "native", &key_text(2), "max")
+            .unwrap_err();
+        assert!(err.contains("SOL"), "{err}");
+        assert_eq!(f.mock.count("sendTransaction"), 0);
+    }
+}
+
+#[test]
+fn sending_all_of_a_token_empties_its_account() {
+    let f = funded();
+    give_usdc(&f, 2_500_000);
+    let v = f
+        .service
+        .solana_send_asset("w", PW, USDC, &key_text(2), "max")
+        .unwrap();
+    assert_eq!(text(&v, &["amount"]), "2.5");
+    assert!(items(&v, &["warnings"]).is_empty());
 }

@@ -1622,3 +1622,30 @@ fn the_wallet_is_locked_again_after_every_call() {
     assert!(f.service.bitcoin_balances("w", "wrong-password").is_err());
     assert!(f.service.bitcoin_balances("w", PW).is_ok());
 }
+
+#[test]
+fn sending_the_maximum_spends_every_coin_without_change() {
+    let f = funded(vec![coin(1, 60_000), coin(2, 40_000)]);
+    let fee = fee_rate("10");
+    let dry = f
+        .service
+        .bitcoin_simulate_transaction("w", PW, &params(Some(RECIPIENT), Some("max")), &fee)
+        .unwrap();
+    let sent = send(&f, RECIPIENT, "max", Some("10")).unwrap();
+    let transaction = sent_tx(&f);
+    assert_eq!(
+        (transaction.inputs.len(), transaction.outputs.len()),
+        (2, 1)
+    );
+    let paid: u64 = text(&sent, &["network_fee_sats"]).parse().unwrap();
+    assert_eq!(transaction.outputs[0].value, 100_000 - paid);
+    for v in [&dry, &sent] {
+        assert_eq!(text(v, &["amount_sats"]), (100_000 - paid).to_string());
+        assert_eq!(field(v, &["max"]), &Value::Bool(true));
+        assert!(
+            field(v, &["warnings"])
+                .to_json()
+                .contains("empties the wallet")
+        );
+    }
+}

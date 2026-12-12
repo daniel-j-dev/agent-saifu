@@ -2,7 +2,7 @@
 
 A [Dioxus](https://dioxuslabs.com) 0.7 app for desktop, Android and iOS. It is a separate crate: the wallet lives in [`../core`](../core) and keeps working on its own through MCP. Nothing in `core/` depends on this folder.
 
-The design follows [`../saifu-app-design`](../saifu-app-design): one vertical column that is the same on phones and desktops, with Wallet, Swap, Activity, Agent and Settings tabs. The **Agent** tab is shown but does nothing yet.
+The design follows [`../saifu-app-design`](../saifu-app-design): one vertical column that is the same on phones and desktops, with Wallet, Swap, Activity, Agent and Settings tabs. The **Agent** tab is a chat with a model that uses the wallet's tools.
 
 ## How it talks to the wallet
 
@@ -10,9 +10,13 @@ The app links `agent-saifu-core` as a library and drives the same `Toolbox` the 
 
 **One password, then refresh freely.** Unlocking a wallet once keeps its public address (and, for Ethereum, its networks and tokens) in memory until the app closes, using core's `WalletService::public_view`. The ↻ button next to the wallet switcher, switching back to an unlocked wallet, and finishing a send, swap or approved request all re-read balances with no password, on every screen at once. No key is ever kept: signing, sending, secrets and history still ask for the password. The ◉ button only masks balances.
 
+**Networks.** A Sui or Solana wallet's network is saved in its vault, so switching asks for the password and also applies to agents using the wallet. The app names the network on screen in every payment, so an agent that switches the wallet meanwhile cannot redirect one.
+
 **Swap safety floor.** The review screen shows the quote's minimum received and, below it, the lower floor the swap is actually refused under (the minimum minus 0.5%). The wallet re-quotes when it swaps, so a floor equal to the old quote would refuse swaps over tiny price moves; the slippage setting still bounds the price.
 
 **Token search.** The pay and receive tokens on Swap and the asset on Send are one searchable dropdown (pay lists only what you hold; receive and Send search by name, symbol or address). The search is fed by OpenOcean's token lists (Ethereum and every layer 2 it serves), Jupiter (Solana) and OpenOcean plus DexScreener markets (Sui), with your own tokens first ([`src/tokens.rs`](src/tokens.rs), [`src/picker.rs`](src/picker.rs)). Results are third-party data: addresses are validated, verified lists are marked, and the review screen shows the token the wallet itself resolved. `cargo test live -- --ignored` checks the real services.
+
+**Images.** Native coin icons are built in (`assets/coins/`). Other coin icons and Sui object images are downloaded by `agent_saifu_core::media`, which checks every address, and reach the page as `data:` URLs ([`src/images.rs`](src/images.rs)); see "Images and coin icons" in the spec. `cargo test live_icons -- --ignored --nocapture` checks the real icon sources.
 
 Wallets are stored in `$AGENT_SAIFU_HOME` (default `~/.agent-saifu`, the same place the MCP server uses on desktop). On Android and iOS the app's private storage is used.
 
@@ -20,10 +24,13 @@ Wallets are stored in `$AGENT_SAIFU_HOME` (default `~/.agent-saifu`, the same pl
 
 | Area | Where |
 |---|---|
-| Create, import (recovery phrase, private key or encrypted backup ZIP), switch, rename, remove wallets | Wallet pill / ▦ button, Settings → Manage wallets |
-| Unlock to see address and balances | Wallet tab (◉ / ⊘) |
-| Send (with review and simulation first), receive (QR), asset details | Wallet tab |
-| Swap with token search, route, fees and minimum received shown before approval, slippage setting | Swap tab |
+| Create, import (recovery phrase, private key or encrypted backup ZIP), switch, rename, remove wallets; each shows whether it is post-quantum safe, and new Sui wallets are by default (standard is an option) | Wallet pill / ▦ button, Settings → Manage wallets |
+| Unlock to see address (with a copy button) and balances, with coin icons | Wallet tab (◉ / ⊘) |
+| NFTs and other objects of a Sui wallet, with their images, including those in its kiosks | Wallet tab → Objects |
+| Send (with review and simulation first, and a MAX button), receive (QR), asset details | Wallet tab |
+| Switch a Sui or Solana wallet between Mainnet, Testnet and Devnet; a test network is labelled on the wallet card | Wallet tab → network name next to "Your assets" |
+| Agent: off and without any connection until *Enable agent* is clicked; sign in with ChatGPT, or use a ChatGPT or Claude API key; choose the model; give it access to wallets (the password is typed once); approve what it does with a tap, or turn approvals off; switches for everything dangerous | Agent tab |
+| Swap with token search, a MAX button, route, fees and minimum received shown before approval, slippage setting | Swap tab |
 | Refresh balances on every screen without the password | ↻ in the header |
 | Connect an app by WalletConnect link, approve or decline, disconnect | Wallet tab → Connect, Settings → Connected apps |
 | Incoming WalletConnect requests: popup at the top, listed in Activity, full transaction screen with password-gated simulation, approve or reject | Popup / Activity tab |
@@ -118,6 +125,7 @@ Pure logic (formatting, parsing the wallet's JSON, QR encoding, argument buildin
 
 ## Layout
 
+- `src/agent/`: the Agent tab. `policy.rs` (what it may do), `manual.rs` (`SKILL.md` and `spec.md` for the model), `run.rs` (the loop between model and tools), `mod.rs` (the app's side: approvals, state), `client.rs`, `claude.rs`, `openai.rs`, `chatgpt.rs` (providers and sign-in), `view.rs` (screens)
 - `src/backend.rs`: worker thread and tool calls; `src/demo.rs`: canned data for the `demo` feature
 - `src/model.rs`: typed views of the wallet's JSON; `src/fmt.rs`: text helpers
 - `src/state.rs`: shared state, sheets, polling of WalletConnect

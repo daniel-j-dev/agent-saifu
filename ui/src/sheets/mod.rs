@@ -31,6 +31,7 @@ pub fn SheetHost() -> Element {
                 Sheet::Send(asset) => rsx! { money::SendSheet { initial: asset } },
                 Sheet::Receive => rsx! { money::ReceiveSheet {} },
                 Sheet::Asset(asset) => rsx! { money::AssetSheet { asset } },
+                Sheet::Object(object) => rsx! { crate::objects::ObjectSheet { object } },
                 Sheet::SwapReview(draft) => rsx! { money::SwapReviewSheet { draft } },
                 Sheet::Slippage => rsx! { money::SlippageSheet {} },
                 Sheet::Security => rsx! { secrets::SecuritySheet {} },
@@ -49,6 +50,9 @@ pub fn SheetHost() -> Element {
                 Sheet::Connect => rsx! { connect::ConnectSheet {} },
                 Sheet::Sessions => rsx! { connect::SessionsSheet {} },
                 Sheet::Session(topic) => rsx! { connect::SessionSheet { topic } },
+                Sheet::AgentSettings => rsx! { crate::agent::AgentSettingsSheet {} },
+                Sheet::AgentAccess(wallet) => rsx! { crate::agent::AgentAccessSheet { wallet } },
+                Sheet::AgentPlan => rsx! { crate::agent::PlanSheet {} },
                 Sheet::Proposal(id) => rsx! { connect::ProposalSheet { id } },
             }
         }

@@ -3,13 +3,13 @@
 //! Keys are Ed25519. A seed phrase derives its account with SLIP-0010 at `m/44'/501'/0'/0'`,
 //! the path Phantom uses for its first account, so a phrase from Phantom gives the same address.
 //! The vault is encrypted exactly like the Ethereum and Sui wallets' (MetaMask's scheme) and its
-//! plaintext follows the same keyring layout (`HD Key Tree` / `Simple Key Pair`), plus the one
-//! cluster the wallet is bound to.
+//! plaintext follows the same keyring layout (`HD Key Tree` / `Simple Key Pair`), plus the
+//! cluster the wallet is using.
 
 use super::address::{self, Pubkey};
 use super::network::SolanaNetwork;
 use crate::crypto::secret::{SecretBytes, SecretString, zeroize};
-use crate::crypto::slip10::{Ed25519Node, SOLANA_DEFAULT_PATH};
+use crate::crypto::slip10::{Curve, HardenedNode, SOLANA_DEFAULT_PATH};
 use crate::crypto::{base58, bip39, ed25519, hex};
 use crate::json::{self, Value};
 use crate::vault::{self, EncryptedVault};
@@ -107,7 +107,7 @@ pub fn parse_private_key(input: &str) -> Result<SecretBytes, String> {
 /// First Solana account (`m/44'/501'/0'/0'`) of a mnemonic.
 pub fn derive_account_key(mnemonic: &str) -> Result<SecretBytes, String> {
     let seed = bip39::mnemonic_to_seed(mnemonic, "")?;
-    let master = Ed25519Node::from_seed(seed.expose())?;
+    let master = HardenedNode::from_seed(Curve::Ed25519, seed.expose())?;
     let account = master.derive_path(SOLANA_DEFAULT_PATH)?;
     Ok(SecretBytes::new(account.private_key().to_vec()))
 }

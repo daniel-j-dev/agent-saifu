@@ -19,20 +19,12 @@ struct OpenSui {
     chain: &'static str,
 }
 
-fn public_key_bytes(vault: &SuiVault) -> Result<[u8; 32], String> {
-    let key = vault.signer()?;
-    key.public_key()
-        .as_bytes()
-        .try_into()
-        .map_err(|_| "unexpected public key length".to_string())
-}
-
 fn strings(items: &[String]) -> Value {
     Value::Array(items.iter().map(|s| Value::str(s)).collect())
 }
 
 impl WalletService {
-    /// Connects a dapp that asked for Sui. The wallet's own network is the only chain granted.
+    /// Connects a dapp that asked for Sui. The network in use is the only chain granted.
     pub(crate) fn wc_approve_session_sui(
         &self,
         proposal_id: u64,
@@ -51,7 +43,8 @@ impl WalletService {
         let chain = vault.network.chain_name();
         let approval = namespaces::plan_sui_approval(&data, chain)?;
         let address = vault.address()?.to_string();
-        let accounts = namespaces::sui_accounts_value(&public_key_bytes(&vault)?, &address);
+        let accounts =
+            namespaces::sui_accounts_value(&vault.signer()?.flagged_public_key(), &address);
         let terms = SessionTerms {
             namespaces: namespaces::sui_settle_namespaces(&approval, &address),
             properties: Some(Value::object(vec![(
@@ -108,7 +101,7 @@ impl WalletService {
         let chain = vault.network.chain_name();
         if request.sui_chain.as_deref() != Some(chain) {
             return Err(format!(
-                "this request is for {}, but this wallet is on {chain}",
+                "this request is for {}, but this wallet is on {chain}; use switch_network, or pass 'network' for this call",
                 request.sui_chain.as_deref().unwrap_or("another chain")
             ));
         }
@@ -321,8 +314,10 @@ impl WalletService {
         let (answer, mut report) = match open.sui.kind {
             SuiKind::GetAccounts => {
                 let address = open.vault.address()?.to_string();
-                let accounts =
-                    namespaces::sui_accounts_value(&public_key_bytes(&open.vault)?, &address);
+                let accounts = namespaces::sui_accounts_value(
+                    &open.vault.signer()?.flagged_public_key(),
+                    &address,
+                );
                 (
                     accounts,
                     Value::object(vec![("address", Value::String(address))]),
@@ -344,12 +339,15 @@ impl WalletService {
                 let transaction = &transaction;
                 tx::check_signable(transaction, &s.owner)?;
                 Self::sui_check_chain(transaction, &s)?;
-                if open.sui.kind == SuiKind::SignTransaction {
+                let sign_only = open.sui.kind == SuiKind::SignTransaction;
+                let bytes = tx::encode(transaction)?;
+                let action = if sign_only { "signing" } else { "sending" };
+                Self::sui_dry_run_before(&s, &bytes, action)?;
+                if sign_only {
                     let signature = {
                         let key = open.vault.signer()?;
                         tx::sign_transaction(&key, transaction)?
                     };
-                    let bytes = tx::encode(transaction)?;
                     (
                         Value::object(vec![
                             ("signature", Value::str(&signature)),
@@ -365,21 +363,6 @@ impl WalletService {
                         ]),
                     )
                 } else {
-                    let dry = s.gql.simulate(&tx::encode(transaction)?);
-                    match &dry {
-                        Ok(effects) if effects.success => {}
-                        Ok(effects) => {
-                            return Err(format!(
-                                "not sending: the dry run of this transaction fails ({})",
-                                effects.error.as_deref().unwrap_or("unknown reason")
-                            ));
-                        }
-                        Err(e) => {
-                            return Err(format!(
-                                "not sending: the dry run could not be completed ({e})"
-                            ));
-                        }
-                    }
                     // Once submission starts the request is closed whatever happens, so it can never be
                     // approved (and submitted) a second time.
                     let submitted = match Self::sui_submit(&s, &open.vault, transaction) {

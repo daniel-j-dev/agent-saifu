@@ -6,10 +6,12 @@ use dioxus::prelude::*;
 
 use crate::backend::Args;
 use crate::fmt::{
-    chain_symbol, expires_in, parse_chain_id, short_address, supports_walletconnect, trim_amount,
-    usd,
+    chain_symbol, expires_in, network_label, parse_chain_id, short_address, supports_walletconnect,
+    trim_amount, usd,
 };
+use crate::images::TokenIcon;
 use crate::model::{Asset, WcRequest, text};
+use crate::objects::ObjectsPanel;
 use crate::state::{ActivityKind, AppState, Sheet, Tab, ago, now_secs};
 use crate::widgets::*;
 
@@ -46,6 +48,7 @@ pub(crate) fn wallet_gate(state: AppState, title: &str, subtitle: &str) -> Optio
 #[component]
 pub fn WalletPage() -> Element {
     let state = use_context::<AppState>();
+    let mut objects_tab = use_signal(|| false);
     if let Some(gate) = wallet_gate(state, "Your wallet.", "A space of your own.") {
         return gate;
     }
@@ -64,6 +67,10 @@ pub fn WalletPage() -> Element {
         (None, true) => "Balances hidden".to_string(),
         (None, false) => "Balances are private".to_string(),
     };
+    let address = snapshot
+        .as_ref()
+        .map(|s| s.address.clone())
+        .filter(|a| !a.is_empty());
     let problem = snapshot.as_ref().and_then(|s| s.error.clone());
     let networks = snapshot.as_ref().map(|s| s.networks().len()).unwrap_or(0);
     let assets: Vec<Asset> = snapshot
@@ -74,6 +81,16 @@ pub fn WalletPage() -> Element {
     let symbol = chain_symbol(wallet.chain);
     let chain_name = wallet.chain.display_name();
     let is_eth = wallet.chain == Blockchain::Ethereum;
+    let network = state
+        .current_snapshot()
+        .map(|s| s.network)
+        .unwrap_or_default();
+    let networks_label = match network_label(wallet.chain, &network) {
+        "" => "Networks".to_string(),
+        label => label.to_string(),
+    };
+    let has_objects = wallet.chain == Blockchain::Sui;
+    let show_objects = has_objects && *objects_tab.read();
 
     rsx! {
         div { class: "row between intro",
@@ -82,7 +99,7 @@ pub fn WalletPage() -> Element {
                 h1 { class: "tight", "Your wallet." }
             }
             button { class: "pill", onclick: move |_| state.open(Sheet::Wallets),
-                Coin { symbol: symbol.to_string(), small: true }
+                ChainIcon { symbol: symbol.to_string(), small: true }
                 "{chain_name} ⌄"
             }
         }
@@ -105,7 +122,16 @@ pub fn WalletPage() -> Element {
                 }
             }
             div { class: "balance", "{balance}" }
-            div { class: "change", "{change}" }
+            div { class: "change",
+                "{change}"
+                if let Some(address) = address {
+                    CopyButton { text: address, label: "Copy address" }
+                }
+            }
+            div {
+                QuantumBadge { post_quantum: wallet.post_quantum, show_beta: false }
+                TestNetworkBadge { chain: wallet.chain, network: network.clone() }
+            }
             div { class: "card-bottom",
                 span {
                     if unlocked {
@@ -142,9 +168,25 @@ pub fn WalletPage() -> Element {
                     span { class: "sub", "{count}" }
                 }
             }
-            button { class: "text-btn", onclick: move |_| state.open(Sheet::Networks), "Networks ⌄" }
+            button { class: "text-btn", onclick: move |_| state.open(Sheet::Networks), "{networks_label} ⌄" }
         }
-        if unlocked {
+        if unlocked && has_objects {
+            div { class: "segmented", role: "tablist",
+                for (label , objects) in [("Coins", false), ("Objects", true)] {
+                    button {
+                        key: "{label}",
+                        role: "tab",
+                        aria_selected: "{show_objects == objects}",
+                        class: if show_objects == objects { "active" } else { "" },
+                        onclick: move |_| objects_tab.set(objects),
+                        "{label}"
+                    }
+                }
+            }
+        }
+        if unlocked && show_objects {
+            ObjectsPanel { key: "{wallet.name} {network}", wallet: wallet.name.clone() }
+        } else if unlocked {
             if let Some(problem) = problem {
                 Alert { message: format!("Balances could not be loaded: {problem} Tap ↻ to try again.") }
             }
@@ -204,7 +246,7 @@ fn AssetRow(asset: Asset, show_network: bool) -> Element {
     let picked = asset.clone();
     rsx! {
         button { class: "asset", onclick: move |_| state.open(Sheet::Asset(picked.clone())),
-            Coin { symbol: asset.symbol.clone() }
+            TokenIcon { symbol: asset.symbol.clone(), token: asset.asset.clone(), chain_id: asset.chain_id, network: asset.network.clone() }
             span { class: "grow",
                 strong { "{asset.name}" }
                 span { class: "sub", "{sub}" }
@@ -339,6 +381,7 @@ fn HistoryPanel() -> Element {
     let is_eth = wallet.chain == Blockchain::Ethereum;
     let name = wallet.name.clone();
     let load = move |_| {
+        let network = state.call_network(&wallet);
         let chain = if is_eth {
             match parse_chain_id(&chain_id.read()) {
                 Some(c) => Some(c),
@@ -351,6 +394,7 @@ fn HistoryPanel() -> Element {
             .text("wallet_name", &name)
             .text("password", &password.read())
             .opt_int("chain_id", chain)
+            .opt("network", &network)
             .int("limit", 20)
             .build();
         let name = name.clone();
@@ -450,10 +494,11 @@ pub fn SettingsPage() -> Element {
         Intro { title: "Make it yours.", subtitle: "A few thoughtful controls. Nothing in your way." }
         div { class: "panel soft",
             div { class: "row",
-                Coin { symbol: symbol.to_string() }
+                ChainIcon { symbol: symbol.to_string() }
                 div { class: "grow",
                     h3 { "{wallet.name}" }
                     p { class: "sub", "{chain_name} · vault locked" }
+                    QuantumBadge { post_quantum: wallet.post_quantum }
                 }
             }
         }

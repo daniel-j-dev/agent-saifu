@@ -3,17 +3,16 @@
 //! Transactions are assembled offline with the Sui SDK's `TransactionBuilder` from data read
 //! over GraphQL (coins, gas price, epoch), then dry-run before anything is signed.
 
-use sui_crypto::SuiSigner;
-use sui_crypto::ed25519::Ed25519PrivateKey;
 use sui_sdk_types::bcs::{FromBcs, ToBcs};
 use sui_sdk_types::{
-    Address, Argument as CommandArgument, Command, Digest, Input, PersonalMessage, StructTag,
-    Transaction, TransactionExpiration, TransactionKind, TypeTag, UserSignature,
+    Address, Argument as CommandArgument, Command, Digest, Input, StructTag, Transaction,
+    TransactionExpiration, TransactionKind, TypeTag,
 };
 use sui_transaction_builder::{Argument, ObjectInput, TransactionBuilder};
 
 use super::coins::{self, SUI_COIN_TYPE};
 use super::gql::{CoinObject, Effects, GasSummary};
+use super::key::SuiKey;
 use crate::crypto::{base64, random};
 use crate::eth::explorer::sanitize_text;
 use crate::json::Value;
@@ -21,7 +20,7 @@ use crate::json::Value;
 /// Sui's protocol limits.
 pub const MAX_GAS_BUDGET: u64 = 50_000_000_000;
 pub const MAX_GAS_OBJECTS: usize = 256;
-const MAX_MERGE_INPUTS: usize = 250;
+pub const MAX_MERGE_INPUTS: usize = 250;
 /// Same safety margin the official TypeScript SDK adds on top of the simulated computation cost.
 const BUDGET_OVERHEAD_UNITS: u64 = 1000;
 const MIN_BUDGET_UNITS: u64 = 2000;
@@ -43,6 +42,55 @@ impl Holdings {
     pub fn total(&self) -> u128 {
         self.coin_total() + self.address_balance
     }
+
+    /// Keeps the largest coins that fit in one transaction that moves everything; gives the total
+    /// of what had to be left out.
+    pub fn keep_movable(&mut self, coin_type: &str) -> u128 {
+        let most = if coins::is_sui(coin_type) {
+            MAX_GAS_OBJECTS
+        } else {
+            MAX_MERGE_INPUTS
+        };
+        let before = self.total();
+        self.coins.truncate(most);
+        before - self.total()
+    }
+}
+
+/// How much of a coin a transaction takes from the wallet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Take {
+    Exact(u64),
+    /// All SUI: the gas coin itself is handed over, so nothing but the fee is lost and nothing
+    /// stays behind. (When gas comes from the address balance, the unused budget stays.)
+    AllSui,
+}
+
+impl From<u64> for Take {
+    fn from(amount: u64) -> Take {
+        Take::Exact(amount)
+    }
+}
+
+/// The most SUI that can be taken as an exact amount while `budget` is kept for gas.
+pub fn max_sui_amount(sui: &Holdings, budget: u64) -> Result<u64, String> {
+    let budget128 = u128::from(budget);
+    let available = if sui.coin_total() >= budget128 {
+        sui.total()
+    } else {
+        sui.address_balance
+    };
+    available
+        .checked_sub(budget128)
+        .filter(|left| *left > 0)
+        .and_then(|left| u64::try_from(left).ok())
+        .ok_or_else(|| {
+            format!(
+                "the wallet's {} SUI does not cover the {} SUI kept for gas, so there is nothing left to swap",
+                coins::format_amount(sui.total(), coins::SUI_DECIMALS),
+                coins::format_amount(budget128, coins::SUI_DECIMALS)
+            )
+        })
 }
 
 /// Network facts every transaction needs.
@@ -257,24 +305,72 @@ pub fn insufficient(coin_type: &str, needed: u128, spend: &Holdings) -> String {
     )
 }
 
+/// Produces one coin of all the wallet's SUI; see `Take::AllSui`.
+fn extract_all_sui(
+    tx: &mut TransactionBuilder,
+    sui: &Holdings,
+    gas: &GasChoice,
+    budget: u64,
+) -> Result<Argument, String> {
+    let tag: TypeTag = struct_tag(SUI_COIN_TYPE)?.into();
+    let large = |_| "amount too large".to_string();
+    match gas {
+        GasChoice::Coins(_) => {
+            let gas_coin = tx.gas();
+            if sui.address_balance > 0 {
+                let rest = u64::try_from(sui.address_balance).map_err(large)?;
+                let withdrawn = tx.funds_withdrawal_coin(tag, rest);
+                tx.merge_coins(gas_coin, vec![withdrawn]);
+            }
+            Ok(gas_coin)
+        }
+        GasChoice::AddressBalance => {
+            let rest = sui
+                .address_balance
+                .checked_sub(u128::from(budget))
+                .filter(|rest| *rest > 0)
+                .ok_or("the wallet's SUI only covers the network fee, so there is nothing left to send")?;
+            let coin = tx.funds_withdrawal_coin(tag, u64::try_from(rest).map_err(large)?);
+            let others: Vec<Argument> = sui
+                .coins
+                .iter()
+                .take(MAX_MERGE_INPUTS)
+                .map(|c| tx.object(object_input(c)))
+                .collect();
+            if !others.is_empty() {
+                tx.merge_coins(coin, others);
+            }
+            Ok(coin)
+        }
+    }
+}
+
 /// What to do with the extracted coin: add commands that consume it.
 pub type Body<'a> = &'a dyn Fn(&mut TransactionBuilder, Argument) -> Result<(), String>;
 
-/// Builds the full transaction: extract `amount` of `coin_type`, run `body` on it, pay gas.
+/// Builds the full transaction: take `amount` of `coin_type`, run `body` on it, pay gas.
 pub fn assemble(
     sender: Address,
     env: &GasEnv,
     budget: u64,
     sui: &Holdings,
     coin_type: &str,
-    amount: u64,
+    amount: impl Into<Take>,
     spend: &Holdings,
     body: Body<'_>,
 ) -> Result<(Transaction, GasChoice), String> {
-    let also_needed = if coins::is_sui(coin_type) { amount } else { 0 };
+    let take = amount.into();
+    let also_needed = match take {
+        Take::AllSui => u64::MAX,
+        Take::Exact(amount) if coins::is_sui(coin_type) => amount,
+        Take::Exact(_) => 0,
+    };
     let gas = select_gas(sui, budget, also_needed)?;
     let mut tx = TransactionBuilder::new();
-    let coin = extract_coin(&mut tx, coin_type, amount, spend, &gas, budget)?;
+    let coin = match take {
+        Take::AllSui => extract_all_sui(&mut tx, sui, &gas, budget)?,
+        Take::Exact(amount) => extract_coin(&mut tx, coin_type, amount, spend, &gas, budget)?,
+    };
     body(&mut tx, coin)?;
     let transaction = finish(tx, sender, env, budget, &gas)?;
     Ok((transaction, gas))
@@ -397,19 +493,12 @@ pub fn digest_of(transaction: &Transaction) -> String {
 }
 
 /// A signature in the serialized `flag || signature || public key` form, base64 encoded.
-pub fn sign_transaction(
-    key: &Ed25519PrivateKey,
-    transaction: &Transaction,
-) -> Result<String, String> {
-    key.sign_transaction(transaction)
-        .map(|s: UserSignature| s.to_base64())
-        .map_err(|_| "signing failed".to_string())
+pub fn sign_transaction(key: &SuiKey, transaction: &Transaction) -> Result<String, String> {
+    key.sign_transaction(transaction).map(|s| s.to_base64())
 }
 
-pub fn sign_personal_message(key: &Ed25519PrivateKey, message: &[u8]) -> Result<String, String> {
-    key.sign_personal_message(&PersonalMessage(message.into()))
-        .map(|s: UserSignature| s.to_base64())
-        .map_err(|_| "signing failed".to_string())
+pub fn sign_personal_message(key: &SuiKey, message: &[u8]) -> Result<String, String> {
+    key.sign_personal_message(message).map(|s| s.to_base64())
 }
 
 /// Reads a message given as text (default), `hex` or `base64`.
@@ -614,6 +703,8 @@ pub fn is_sui_type(coin_type: &str) -> bool {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::signature_scheme::SignatureScheme;
+    use sui_sdk_types::UserSignature;
     pub fn addr(n: u8) -> Address {
         Address::new([n; 32])
     }
@@ -1106,12 +1197,13 @@ pub mod tests {
         assert_ne!(digest_of(&build()), digest_of(&other));
     }
 
-    #[test]
-    fn signatures_verify_against_the_transaction() {
-        use sui_crypto::SuiVerifier;
-        use sui_crypto::ed25519::Ed25519VerifyingKey;
-        let key = Ed25519PrivateKey::new([3u8; 32]);
-        let me = key.public_key().derive_address();
+    /// The same key bytes as an Ed25519 and as an ML-DSA-65 key.
+    fn both_keys(byte: u8) -> [SuiKey; 2] {
+        [SignatureScheme::Ed25519, SignatureScheme::MlDsa65]
+            .map(|scheme| SuiKey::new(scheme, &[byte; 32]).unwrap())
+    }
+
+    fn transfer_from(me: Address, amount: u64) -> Transaction {
         let sui = holdings(&[10_000_000_000], 0);
         let (tx, _) = assemble(
             me,
@@ -1119,73 +1211,48 @@ pub mod tests {
             5_000_000,
             &sui,
             SUI_COIN_TYPE,
-            7,
+            amount,
             &sui,
             &transfer_body(addr(2)),
         )
         .unwrap();
-        let b64 = sign_transaction(&key, &tx).unwrap();
-        let signature = UserSignature::from_base64(&b64).unwrap();
-        let verifier = Ed25519VerifyingKey::new(&key.public_key()).unwrap();
-        verifier.verify_transaction(&tx, &signature).unwrap();
-        let (other, _) = assemble(
-            me,
-            &env(),
-            5_000_000,
-            &sui,
-            SUI_COIN_TYPE,
-            8,
-            &sui,
-            &transfer_body(addr(2)),
-        )
-        .unwrap();
-        assert!(verifier.verify_transaction(&other, &signature).is_err());
-        // 1 flag byte + 64 signature bytes + 32 public key bytes.
-        assert_eq!(base64::decode(&b64).unwrap().len(), 97);
+        tx
+    }
+
+    #[test]
+    fn signatures_verify_against_the_transaction() {
+        // Flag byte + signature + public key: 1 + 64 + 32, and 1 + 3309 + 1952.
+        for (key, size) in both_keys(3).into_iter().zip([97, 5262]) {
+            let tx = transfer_from(key.address(), 7);
+            let b64 = sign_transaction(&key, &tx).unwrap();
+            let signature = UserSignature::from_base64(&b64).unwrap();
+            key.verify_transaction(&tx, &signature).unwrap();
+            let other = transfer_from(key.address(), 8);
+            assert!(key.verify_transaction(&other, &signature).is_err());
+            assert_eq!(base64::decode(&b64).unwrap().len(), size);
+        }
     }
 
     #[test]
     fn personal_messages_sign_and_verify() {
-        use sui_crypto::SuiVerifier;
-        use sui_crypto::ed25519::Ed25519VerifyingKey;
-        let key = Ed25519PrivateKey::new([4u8; 32]);
-        let b64 = sign_personal_message(&key, b"hello sui").unwrap();
-        let sig = UserSignature::from_base64(&b64).unwrap();
-        let verifier = Ed25519VerifyingKey::new(&key.public_key()).unwrap();
-        verifier
-            .verify_personal_message(&PersonalMessage(b"hello sui".as_slice().into()), &sig)
-            .unwrap();
-        assert!(
-            verifier
-                .verify_personal_message(&PersonalMessage(b"hello Sui".as_slice().into()), &sig)
-                .is_err()
-        );
+        for key in both_keys(4) {
+            let b64 = sign_personal_message(&key, b"hello sui").unwrap();
+            let sig = UserSignature::from_base64(&b64).unwrap();
+            key.verify_personal_message(b"hello sui", &sig).unwrap();
+            assert!(key.verify_personal_message(b"hello Sui", &sig).is_err());
+        }
     }
 
     #[test]
     fn a_personal_message_signature_is_not_a_transaction_signature() {
-        use sui_crypto::SuiVerifier;
-        use sui_crypto::ed25519::Ed25519VerifyingKey;
         // The intent prefix separates the two, so a signed message can never authorise a transfer.
-        let key = Ed25519PrivateKey::new([5u8; 32]);
-        let me = key.public_key().derive_address();
-        let sui = holdings(&[10_000_000_000], 0);
-        let (tx, _) = assemble(
-            me,
-            &env(),
-            5_000_000,
-            &sui,
-            SUI_COIN_TYPE,
-            7,
-            &sui,
-            &transfer_body(addr(2)),
-        )
-        .unwrap();
-        let bytes = tx.to_bcs().unwrap();
-        let as_message =
-            UserSignature::from_base64(&sign_personal_message(&key, &bytes).unwrap()).unwrap();
-        let verifier = Ed25519VerifyingKey::new(&key.public_key()).unwrap();
-        assert!(verifier.verify_transaction(&tx, &as_message).is_err());
+        for key in both_keys(5) {
+            let tx = transfer_from(key.address(), 7);
+            let bytes = tx.to_bcs().unwrap();
+            let as_message =
+                UserSignature::from_base64(&sign_personal_message(&key, &bytes).unwrap()).unwrap();
+            assert!(key.verify_transaction(&tx, &as_message).is_err());
+        }
     }
 
     #[test]
@@ -1193,12 +1260,14 @@ pub mod tests {
         // Computed independently in Python: BLAKE2b-256 over the intent-prefixed bytes, then
         // Ed25519, serialized as flag || signature || public key.
         const TX: &str = "AAACAAjoAwAAAAAAAAAgxzmZG7Y582Gfg7p1QM7XzEsF9jKzVuohMdCH8Za8EY4CAgABAQAAAQEDAAAAAAEBAMc5mRu2OfNhn4O6dUDO18xLBfYys1bqITHQh/GWvBGOAe5KFgKV9sXYxrQQ9X/WruZ3EL7k4iu6jeOkiSImSoO0BQAAAAAAAAAgIejPmaY4BBSQsI3EKYMD24yWq6SQEu2LufZWuZMa8J3HOZkbtjnzYZ+DunVAztfMSwX2MrNW6iEx0IfxlrwRjmQAAAAAAAAAgJaYAAAAAAAA";
-        let key = Ed25519PrivateKey::new(
-            crate::crypto::hex::decode_fixed::<32>(
+        let key = SuiKey::new(
+            SignatureScheme::Ed25519,
+            &crate::crypto::hex::decode(
                 "beb2f065b1c72f05d509d676bc6ac5edaaaaa27e974e6f790249c779f19409a3",
             )
             .unwrap(),
-        );
+        )
+        .unwrap();
         let transaction = decode(TX).unwrap();
         assert_eq!(
             digest_of(&transaction),

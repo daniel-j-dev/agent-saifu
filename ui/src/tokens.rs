@@ -20,6 +20,9 @@ use std::rc::Rc;
 use agent_saifu_core::eth::explorer::sanitize_text_max;
 use agent_saifu_core::http::HttpClient;
 use agent_saifu_core::json::{self, Value};
+use agent_saifu_core::media::normalize_image_url;
+use agent_saifu_core::sui::gql::Gql;
+use agent_saifu_core::sui::network::SuiNetwork;
 use agent_saifu_core::swap_config::OPENOCEAN_API_BASE_URL;
 
 const JUPITER_SEARCH_URLS: [&str; 2] = [
@@ -27,11 +30,20 @@ const JUPITER_SEARCH_URLS: [&str; 2] = [
     "https://lite-api.jup.ag/tokens/v2/search",
 ];
 const DEXSCREENER_SEARCH_URL: &str = "https://api.dexscreener.com/latest/dex/search";
+const DEXSCREENER_TOKENS_URL: &str = "https://api.dexscreener.com/tokens/v1";
+/// How many tokens Jupiter and DexScreener describe per request.
+const JUPITER_BATCH: usize = 100;
+const DEXSCREENER_BATCH: usize = 30;
 const MAX_RESULTS: usize = 40;
 const MAX_QUERY_CHARS: usize = 64;
 /// Pairs with less liquidity than this (USD) are mostly dead or scam tokens.
 const MIN_LIQUIDITY_USD: f64 = 1_000.0;
 const EVM_NATIVE: &str = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+/// How some networks' lists spell their native coin (Polygon has its own contract for it).
+const NATIVE_ALIASES: [&str; 2] = [
+    "0x0000000000000000000000000000000000000000",
+    "0x0000000000000000000000000000000000001010",
+];
 const SOL_MINT: &str = "So11111111111111111111111111111111111111112";
 const SUI_TYPE: &str = "0x2::sui::SUI";
 
@@ -72,6 +84,8 @@ pub struct Hit {
     /// Marked by a curated source (Jupiter's verified flag, a listed OpenOcean token).
     pub verified: bool,
     pub note: String,
+    /// An address `media::load_image` accepts.
+    pub icon: Option<String>,
 }
 
 impl Hit {
@@ -82,6 +96,10 @@ impl Hit {
             ("address", Value::str(&self.address)),
             ("verified", Value::Bool(self.verified)),
             ("note", Value::str(&self.note)),
+            (
+                "icon",
+                self.icon.as_ref().map_or(Value::Null, |u| Value::str(u)),
+            ),
         ])
     }
 }
@@ -99,6 +117,7 @@ pub fn hits_from_value(value: &Value) -> Vec<Hit> {
                     address: str_of(t, "address").unwrap_or_default().to_string(),
                     verified: t.get("verified").and_then(Value::as_bool) == Some(true),
                     note: str_of(t, "note").unwrap_or_default().to_string(),
+                    icon: str_of(t, "icon").map(str::to_string),
                 })
                 .collect()
         })
@@ -250,6 +269,7 @@ pub fn parse_openocean(body: &str, net: Net) -> Result<Vec<Hit>, String> {
             address,
             verified: str_of(&t, "code").is_some_and(|c| !c.is_empty()),
             note: String::new(),
+            icon: str_of(&t, "icon").and_then(normalize_image_url),
         });
     }
     Ok(hits)
@@ -277,6 +297,7 @@ pub fn parse_jupiter(body: &str) -> Result<Vec<Hit>, String> {
                 address,
                 verified,
                 note: liquidity_note(liquidity),
+                icon: str_of(&t, "icon").and_then(normalize_image_url),
             },
             liquidity,
         ));
@@ -335,6 +356,7 @@ pub fn parse_dexscreener(body: &str, slug: &str, net: Net) -> Result<Vec<Hit>, S
                     address,
                     verified: false,
                     note: String::new(),
+                    icon: pair_icon(pair),
                 },
                 liquidity,
             )),
@@ -348,6 +370,23 @@ pub fn parse_dexscreener(body: &str, slug: &str, net: Net) -> Result<Vec<Hit>, S
             h
         })
         .collect())
+}
+
+/// The picture of a pair's base token.
+fn pair_icon(pair: &Value) -> Option<String> {
+    str_of(pair.get("info")?, "imageUrl").and_then(normalize_image_url)
+}
+
+/// DexScreener's `tokens/v1` answer as `(token, icon)`.
+fn parse_pair_icons(body: &str) -> Vec<(String, String)> {
+    data_array(body)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|pair| {
+            let token = str_of(pair.get("baseToken")?, "address")?;
+            Some((token.to_string(), pair_icon(pair)?))
+        })
+        .collect()
 }
 
 /// `$1.2M liquidity`.
@@ -489,6 +528,102 @@ impl TokenSearch {
         Ok(hits)
     }
 
+    /// Where the icon of each token is, in the order asked. `bound_to` is the network of a Sui or
+    /// Solana wallet. A source that is down leaves gaps and is not an error: the tokens are then
+    /// shown with a letter.
+    pub fn icons(&self, net: Net, bound_to: &str, tokens: &[String]) -> Vec<Option<String>> {
+        let mainnet = matches!(bound_to, "" | "mainnet");
+        let mut icons: Vec<Option<String>> = match net {
+            Net::Evm(_) => {
+                let list = self.list(net).unwrap_or_default();
+                tokens
+                    .iter()
+                    .map(|t| {
+                        list.iter()
+                            .find(|h| {
+                                h.address.eq_ignore_ascii_case(t)
+                                    || (t == "native"
+                                        && NATIVE_ALIASES.contains(&h.address.as_str()))
+                            })
+                            .and_then(|h| h.icon.clone())
+                    })
+                    .collect()
+            }
+            Net::Sui => SuiNetwork::parse(if mainnet { "mainnet" } else { bound_to })
+                .and_then(|n| Gql::new(&*self.http, n).coin_icons(tokens))
+                .unwrap_or_else(|_| vec![None; tokens.len()]),
+            // The mints of other Solana networks mean nothing to Jupiter.
+            Net::Solana if !mainnet => return vec![None; tokens.len()],
+            Net::Solana => self.solana_icons(tokens),
+        };
+        let slug = match net {
+            Net::Evm(id) => dexscreener_slug(id),
+            Net::Sui => mainnet.then_some("sui"),
+            Net::Solana => Some("solana"),
+        };
+        if let Some(slug) = slug {
+            self.fill_from_markets(slug, net, tokens, &mut icons);
+        }
+        icons
+    }
+
+    fn solana_icons(&self, mints: &[String]) -> Vec<Option<String>> {
+        let mut found: Vec<Hit> = vec![];
+        for batch in mints.chunks(JUPITER_BATCH) {
+            let query = encode_query(&batch.join(","));
+            found.extend(
+                JUPITER_SEARCH_URLS
+                    .iter()
+                    .find_map(|base| {
+                        let body = self.http.get(&format!("{base}?query={query}")).ok()?;
+                        parse_jupiter(&body).ok()
+                    })
+                    .unwrap_or_default(),
+            );
+        }
+        mints
+            .iter()
+            .map(|m| {
+                let id = normalise(Net::Solana, m);
+                found
+                    .iter()
+                    .find(|h| h.address == id)
+                    .and_then(|h| h.icon.clone())
+            })
+            .collect()
+    }
+
+    /// Looks up tokens that are still without an icon where they are traded.
+    fn fill_from_markets(
+        &self,
+        slug: &str,
+        net: Net,
+        tokens: &[String],
+        icons: &mut [Option<String>],
+    ) {
+        let missing: Vec<usize> = (0..tokens.len())
+            .filter(|&i| icons[i].is_none() && looks_like_address(net, &tokens[i]))
+            .collect();
+        for batch in missing.chunks(DEXSCREENER_BATCH) {
+            let list: Vec<&str> = batch.iter().map(|&i| tokens[i].as_str()).collect();
+            let url = format!("{DEXSCREENER_TOKENS_URL}/{slug}/{}", list.join(","));
+            let Ok(body) = self.http.get(&url) else {
+                return;
+            };
+            let found = parse_pair_icons(&body);
+            for &i in batch {
+                let same = |t: &str| match net {
+                    Net::Solana => t == tokens[i],
+                    _ => t.eq_ignore_ascii_case(&tokens[i]),
+                };
+                icons[i] = found
+                    .iter()
+                    .find(|(t, _)| same(t))
+                    .map(|(_, url)| url.clone());
+            }
+        }
+    }
+
     fn dexscreener(&self, slug: &str, net: Net, query: &str) -> Result<Vec<Hit>, String> {
         let url = format!("{DEXSCREENER_SEARCH_URL}?q={}", encode_query(query));
         let found = parse_dexscreener(&self.http.get(&url)?, slug, net)?;
@@ -584,8 +719,13 @@ mod tests {
                 .unwrap_or_else(|| Err("no such url".to_string()))
         }
 
-        fn post_json(&self, _: &str, _: &str) -> Result<String, String> {
-            Err("unused".to_string())
+        fn post_json(&self, url: &str, body: &str) -> Result<String, String> {
+            self.requested.borrow_mut().push(body.to_string());
+            self.replies
+                .iter()
+                .find(|(u, _)| url.starts_with(u.as_str()))
+                .map(|(_, r)| r.clone())
+                .unwrap_or_else(|| Err("no such url".to_string()))
         }
     }
 
@@ -861,6 +1001,138 @@ mod tests {
         ]);
         let hits = TokenSearch::new(http).search(Net::Sui, "blub").unwrap();
         assert_eq!(hits[0].symbol, "BLUB");
+    }
+
+    fn owned(tokens: &[&str]) -> Vec<String> {
+        tokens.iter().map(|t| t.to_string()).collect()
+    }
+
+    #[test]
+    fn evm_icons_come_from_the_list_and_then_from_markets() {
+        let pepe = "0x6982508145454Ce325dDbE47a25d4ec3d2311933";
+        let http = Canned::new(vec![
+            (
+                "https://open-api.de1.exchange/v4/1/tokenList",
+                Ok(
+                    r#"{"data":[{"address":"0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48","symbol":"USDC","icon":"https://s3.example.com/usdc.png"},
+                    {"address":"0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE","symbol":"ETH","icon":"https://s3.example.com/eth.png"},
+                    {"address":"0xdac17f958d2ee523a2206206994597c13d831ec7","symbol":"USDT","icon":"http://127.0.0.1/x.png"}]}"#,
+                ),
+            ),
+            (
+                "https://api.dexscreener.com/tokens/v1/ethereum/",
+                Ok(
+                    r#"[{"baseToken":{"address":"0x6982508145454ce325ddbe47a25d4ec3d2311933"},"info":{"imageUrl":"https://cdn.example.com/p?w=1"}},{"baseToken":{"address":"0x1"}}]"#,
+                ),
+            ),
+        ]);
+        let tokens = owned(&[
+            "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+            "native",
+            pepe,
+            "0xdAC17F958D2ee523a2206206994597C13D831ec7",
+        ]);
+        let icons = TokenSearch::new(http.clone()).icons(Net::Evm(1), "", &tokens);
+        assert_eq!(icons[0].as_deref(), Some("https://s3.example.com/usdc.png"));
+        assert_eq!(icons[1].as_deref(), Some("https://s3.example.com/eth.png"));
+        assert_eq!(icons[2].as_deref(), Some("https://cdn.example.com/p?w=1"));
+        assert_eq!(icons[3], None, "an address inside the network is dropped");
+        let asked = http.requested.borrow();
+        assert_eq!(asked.len(), 2);
+        assert!(asked[1].contains(pepe) && !asked[1].contains("native"));
+    }
+
+    #[test]
+    fn solana_icons_are_asked_for_together_and_only_on_mainnet() {
+        let bonk = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
+        let http = Canned::new(vec![(
+            "https://lite-api.jup.ag/tokens/v2/search?query=",
+            Ok(
+                r#"[{"id":"DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263","symbol":"Bonk","icon":"https://j.example.com/b.webp"},
+                {"id":"So11111111111111111111111111111111111111112","symbol":"SOL","icon":"https://j.example.com/s.webp"}]"#,
+            ),
+        )]);
+        let search = TokenSearch::new(http.clone());
+        let tokens = owned(&[bonk, SOL_MINT]);
+        assert_eq!(
+            search.icons(Net::Solana, "mainnet", &tokens),
+            [
+                Some("https://j.example.com/b.webp".to_string()),
+                Some("https://j.example.com/s.webp".to_string())
+            ]
+        );
+        let before = http.requested.borrow().len();
+        assert_eq!(search.icons(Net::Solana, "devnet", &tokens), [None, None]);
+        assert_eq!(http.requested.borrow().len(), before);
+    }
+
+    #[test]
+    fn sui_icons_come_from_the_coins_own_network() {
+        let http = Canned::new(vec![(
+            "https://graphql.testnet.sui.io/graphql",
+            Ok(r#"{"data":{"c0":{"iconUrl":"https://a.io/i.svg"},"c1":null}}"#),
+        )]);
+        let search = TokenSearch::new(http.clone());
+        let tokens = owned(&["0x1::a::A", "0x2::b::B"]);
+        assert_eq!(
+            search.icons(Net::Sui, "testnet", &tokens),
+            [Some("https://a.io/i.svg".to_string()), None]
+        );
+        assert_eq!(
+            http.requested.borrow().len(),
+            1,
+            "testnet coins have no market"
+        );
+        assert_eq!(search.icons(Net::Sui, "mainnet", &tokens), [None, None]);
+    }
+
+    #[test]
+    #[ignore = "needs the network"]
+    fn live_icons_load() {
+        use agent_saifu_core::media::{UreqImages, load_image};
+        let cases: [(Net, &[&str]); 7] = [
+            (
+                Net::Evm(1),
+                &[
+                    "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+                    "0x6982508145454Ce325dDbE47a25d4ec3d2311933",
+                ],
+            ),
+            (
+                Net::Evm(8453),
+                &["0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"],
+            ),
+            (
+                Net::Evm(137),
+                &["native", "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"],
+            ),
+            (Net::Evm(56), &["native"]),
+            (Net::Evm(43114), &["native"]),
+            (
+                Net::Solana,
+                &[
+                    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                    "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263",
+                ],
+            ),
+            (
+                Net::Sui,
+                &[
+                    "0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC",
+                    "0x06864a6f921804860930db6ddbe2e16acdf8504495ea7481637a1c8b9a8fe54b::cetus::CETUS",
+                    "0xdeeb7a4662eec9f2f3def03fb937a663dddaa2e215b8078a284d026b7946c270::deep::DEEP",
+                ],
+            ),
+        ];
+        for (net, tokens) in cases {
+            let tokens = owned(tokens);
+            for (token, url) in tokens.iter().zip(live().icons(net, "mainnet", &tokens)) {
+                let url = url.unwrap_or_else(|| panic!("{net:?} {token}: no icon"));
+                let image = load_image(&UreqImages::new(), &url)
+                    .unwrap_or_else(|e| panic!("{net:?} {token} {url}: {e}"));
+                println!("{net:?} {token}: {} {}", &image[..24], image.len());
+            }
+        }
     }
 
     /// Hits the real services: `cargo test live -- --ignored --nocapture`.

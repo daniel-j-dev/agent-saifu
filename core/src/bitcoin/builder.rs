@@ -212,6 +212,45 @@ pub fn plan_transfer(
     finish(chosen)
 }
 
+/// Spends every coin worth its own fee on one payment to `recipient`, without change.
+pub fn plan_sweep(utxos: &[Utxo], recipient: &Address, rate: FeeRate) -> Result<Plan, PlanError> {
+    let script_len = recipient.script_pubkey().len();
+    let threshold = recipient.dust_threshold();
+    let spend_cost = rate.fee_for(p2wpkh_input_weight().div_ceil(4));
+    let mut inputs: Vec<Utxo> = utxos
+        .iter()
+        .copied()
+        .filter(|u| u.value > spend_cost)
+        .collect();
+    inputs.sort_by_key(|u| (u.value, u.outpoint.txid, u.outpoint.vout));
+    if weight(inputs.len(), script_len, false) > MAX_STANDARD_WEIGHT {
+        return Err(PlanError::TooManyInputs);
+    }
+    let total: u64 = inputs.iter().map(|u| u.value).sum();
+    let vsize = transfer_vsize(inputs.len().max(1), script_len, false);
+    let fee = rate.fee_for(vsize);
+    let amount = match total.checked_sub(fee) {
+        Some(amount) if amount >= threshold => amount,
+        _ => {
+            return Err(PlanError::InsufficientFunds {
+                usable: total,
+                needed: fee.saturating_add(threshold),
+            });
+        }
+    };
+    if fee > MAX_FEE_SATS {
+        return Err(PlanError::FeeTooHigh { fee });
+    }
+    Ok(Plan {
+        inputs,
+        amount,
+        change: None,
+        fee,
+        fee_rate: rate,
+        vsize,
+    })
+}
+
 /// The unsigned transaction for a plan: version 2, every input signalling replaceability
 /// (BIP 125), the recipient first and change (to the wallet's own script) second, and
 /// `lock_time` set to the current block height, which Bitcoin Core does to discourage fee
@@ -407,6 +446,28 @@ mod tests {
         let plan = plan_transfer(&[coin(1, amount + 110)], &p2wpkh(), amount, ONE).unwrap();
         assert_eq!(plan.change, None);
         assert_eq!(plan.fee, 110);
+    }
+
+    #[test]
+    fn a_sweep_spends_every_coin_worth_spending_and_leaves_no_change() {
+        let rate = FeeRate::parse("10").unwrap();
+        let coins = [coin(1, 50_000), coin(2, 100), coin(3, 20_000)];
+        let plan = plan_sweep(&coins, &p2wpkh(), rate).unwrap();
+        assert_eq!(
+            plan.inputs.len(),
+            2,
+            "the 100-satoshi coin costs more than it is worth"
+        );
+        assert_eq!(plan.change, None);
+        assert_eq!(plan.fee, rate.fee_for(transfer_vsize(2, 22, false)));
+        assert_eq!(plan.amount + plan.fee, 70_000);
+        check_balance(&plan);
+        for too_little in [&[][..], &[coin(1, 1_200)]] {
+            assert!(matches!(
+                plan_sweep(too_little, &p2wpkh(), rate),
+                Err(PlanError::InsufficientFunds { .. })
+            ));
+        }
     }
 
     #[test]
