@@ -29,7 +29,7 @@ Wallets are stored in `$AGENT_SAIFU_HOME` (default `~/.agent-saifu`, the same pl
 | NFTs and other objects of a Sui wallet, with their images, including those in its kiosks | Wallet tab → Objects |
 | Send (with review and simulation first, and a MAX button), receive (QR), asset details | Wallet tab |
 | Switch a Sui or Solana wallet between Mainnet, Testnet and Devnet; a test network is labelled on the wallet card | Wallet tab → network name next to "Your assets" |
-| Agent: off and without any connection until *Enable agent* is clicked; sign in with ChatGPT, or use a ChatGPT or Claude API key; choose the model; give it access to wallets (the password is typed once); approve what it does with a tap, or turn approvals off; switches for everything dangerous | Agent tab |
+| Agent: off and without any connection until *Enable agent* is clicked; use a ChatGPT or Claude API key (the ChatGPT sign-in exists but is hidden for now, see the spec); choose the model; give it access to wallets (the password is typed once); approve what it does with a tap, or turn approvals off; switches for everything dangerous; web search through the AI company, and its own browser for websites and dapps (desktop) | Agent tab |
 | Swap with token search, a MAX button, route, fees and minimum received shown before approval, slippage setting | Swap tab |
 | Refresh balances on every screen without the password | ↻ in the header |
 | Connect an app by WalletConnect link, approve or decline, disconnect | Wallet tab → Connect, Settings → Connected apps |
@@ -125,7 +125,9 @@ Pure logic (formatting, parsing the wallet's JSON, QR encoding, argument buildin
 
 ## Layout
 
-- `src/agent/`: the Agent tab. `policy.rs` (what it may do), `manual.rs` (`SKILL.md` and `spec.md` for the model), `run.rs` (the loop between model and tools), `mod.rs` (the app's side: approvals, state), `client.rs`, `claude.rs`, `openai.rs`, `chatgpt.rs` (providers and sign-in), `view.rs` (screens)
+- `src/agent/`: the Agent tab. `policy.rs` (what it may do), `manual.rs` (`SKILL.md` and `spec.md` for the model), `run.rs` (the loop between model and tools), `mod.rs` (the app's side: approvals, state), `client.rs`, `claude.rs`, `openai.rs`, `chatgpt.rs` (providers and sign-in), `web.rs` (the providers' web search), `browse.rs` (the agent's browser tools), `view.rs` (screens)
+- `assets/icons/`: the app icon (`saifu.svg`, a wallet with a right-pointing triangle for a clasp) and the PNG, ICO and raw files made from it for the window, the taskbar and `dx bundle`; see its README. The app draws the same mark as `Logo` (`src/widgets.rs`).
+- `src/browser/`: the agent's browser on desktop: the OS web view in a helper process (`helper.rs`, started as `agent-saifu-ui --browser-helper`), the script each page gets (`page.js`), and the app's side (`mod.rs`). `SAIFU_BROWSER_VISIBLE=1` shows its window. `cargo build && cargo test live_browser -- --ignored` checks it against a local test page (needs a display; in a container, `DISPLAY=:99` with Xvfb)
 - `src/backend.rs`: worker thread and tool calls; `src/demo.rs`: canned data for the `demo` feature
 - `src/model.rs`: typed views of the wallet's JSON; `src/fmt.rs`: text helpers
 - `src/state.rs`: shared state, sheets, polling of WalletConnect

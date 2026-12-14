@@ -12,7 +12,7 @@ use crate::images::TokenIcon;
 use crate::model::Asset;
 use crate::state::AppState;
 use crate::tokens::{Hit, Net, hits_from_value, looks_like_address};
-use crate::widgets::{Alert, Busy};
+use crate::widgets::{Alert, Busy, Caret};
 
 /// A token chosen for a swap.
 #[derive(Clone, Debug, PartialEq)]
@@ -193,7 +193,7 @@ pub fn TokenPicker(
                     onclick: move |_| open.toggle(),
                     TokenIcon { symbol: icon, token: icon_token, chain_id: icon_chain, network: icon_network, small: true }
                     span { class: "picker-label", "{label}" }
-                    span { class: "picker-caret", "⌄" }
+                    span { class: "picker-caret", Caret {} }
                 }
             }
             if is_open {

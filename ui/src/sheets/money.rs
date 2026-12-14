@@ -78,6 +78,8 @@ pub fn SendSheet(initial: Option<String>) -> Element {
     let fee_b = use_signal(String::new);
     let password = use_secret();
     let mut step = use_signal(|| Step::Form);
+    // Whether the review asks for the password: when it was not typed to unlock the wallet.
+    let mut password_on_review = use_signal(|| false);
     let simulate = use_task();
     let send = use_task();
     let balance_task = use_task();
@@ -166,9 +168,14 @@ pub fn SendSheet(initial: Option<String>) -> Element {
             } else {
                 selected_asset.as_str()
             };
+            // The preview needs no password; only sending unlocks the wallet's key.
+            let typed = match for_send {
+                true => password.read().clone(),
+                false => String::new(),
+            };
             let args = Args::new()
                 .text("wallet_name", &wallet_name)
-                .text("password", &password.read())
+                .opt("password", &typed)
                 .opt_int("chain_id", effective_chain)
                 .opt("network", if for_send { &network } else { &shown_network })
                 .text("to", to.read().trim())
@@ -190,7 +197,8 @@ pub fn SendSheet(initial: Option<String>) -> Element {
         }
     };
 
-    let known = snapshot.is_some();
+    // Unlocked earlier, so the preview needs no password (unless the wallet's thread says not).
+    let known = snapshot.is_some() && !preview_found_it_locked(&simulate.read());
     let masked = *state.hidden.read();
     let held = snapshot
         .as_ref()
@@ -218,6 +226,7 @@ pub fn SendSheet(initial: Option<String>) -> Element {
     };
     let review = {
         let build_args = build_args.clone();
+        let wallet_name = wallet_name.clone();
         move |_| {
             if to.read().trim().is_empty() {
                 return state.toast("Enter a recipient address.");
@@ -231,13 +240,19 @@ pub fn SendSheet(initial: Option<String>) -> Element {
             if selected_asset.is_empty() {
                 return state.toast("Choose what to send.");
             }
-            if password.read().is_empty() {
-                return state.toast("Enter the wallet password to review.");
+            // A wallet unlocked earlier previews without its password; a locked one is unlocked
+            // once with it, and the same password then approves the payment.
+            if !known && password.read().is_empty() {
+                return state.toast("Enter the wallet password to unlock it.");
             }
-            run_tool(
+            password_on_review.set(known);
+            run_preview(
+                state,
                 simulate,
+                &wallet_name,
                 "simulate_transaction",
                 build_args(false).build(),
+                (!known).then(|| password.read().clone()),
                 move |_| step.set(Step::Review),
             );
         }
@@ -245,6 +260,9 @@ pub fn SendSheet(initial: Option<String>) -> Element {
     let confirm = {
         let symbol = symbol.clone();
         move |_| {
+            if password.read().is_empty() {
+                return state.toast("Enter the wallet password to approve.");
+            }
             let (symbol, typed) = (symbol.clone(), amount.read().trim().to_string());
             run_tool(
                 send,
@@ -279,6 +297,7 @@ pub fn SendSheet(initial: Option<String>) -> Element {
     let worked_out = sent.as_ref().or(simulation.as_ref());
     let summary_amount = format!("{} {}", resolved_amount(&amount.read(), worked_out), symbol);
     let busy = simulate.read().is_busy() || send.read().is_busy();
+    let needs_password = *password_on_review.read();
     let heading = match *step.read() {
         Step::Form => "Send with confidence.",
         Step::Review => "Review payment",
@@ -345,8 +364,12 @@ pub fn SendSheet(initial: Option<String>) -> Element {
                             Field { label: fee_b_label, value: fee_b, placeholder: "Automatic", kind: "number" }
                         }
                     }
-                    PasswordField { value: password }
-                    Notice { "The wallet unlocks only to check this payment. You approve it on the next screen." }
+                    if known {
+                        Notice { "The preview needs no password. You enter it when you approve the payment." }
+                    } else {
+                        PasswordField { value: password }
+                        Notice { "The wallet is locked: your password unlocks it once to check this payment, and approves it on the next screen." }
+                    }
                     TaskStatus { task: simulate, label: "Checking the payment on the network…" }
                     button { class: "primary", disabled: busy, onclick: review, "Review payment →" }
                 },
@@ -363,6 +386,10 @@ pub fn SendSheet(initial: Option<String>) -> Element {
                     }
                     if let Some(result) = simulation.clone() {
                         ReviewView { review: result }
+                    }
+                    if needs_password {
+                        PasswordField { value: password }
+                        p { class: "sub", "Approving unlocks {wallet_name} to sign and send this payment. It locks again right after." }
                     }
                     TaskStatus { task: send, label: "Signing and sending…" }
                     button { class: "primary", disabled: busy || !simulation_ok, onclick: confirm, "Approve & send" }
@@ -554,15 +581,22 @@ pub fn SwapReviewSheet(draft: SwapDraft) -> Element {
     let mut done = use_signal(|| false);
     let slippage = *state.slippage_bps.read();
     let name = wallet.name.clone();
+    // A wallet unlocked earlier is quoted without its password; it is asked for on approval.
+    let known = state.current_snapshot().is_some() && !preview_found_it_locked(&quote_task.read());
+    let mut password_on_review = use_signal(|| known);
 
     let network = state.call_network(&wallet);
     let base = {
         let draft = draft.clone();
         let name = name.clone();
-        move |amount: &str| {
+        move |amount: &str, with_password: bool| {
+            let typed = match with_password {
+                true => password.read().clone(),
+                false => String::new(),
+            };
             Args::new()
                 .text("wallet_name", &name)
-                .text("password", &password.read())
+                .opt("password", &typed)
                 .opt("network", &network)
                 .opt_int("from_chain_id", draft.chain_id)
                 .text("from_token", &draft.from_token)
@@ -572,16 +606,37 @@ pub fn SwapReviewSheet(draft: SwapDraft) -> Element {
                 .int("slippage_bps", slippage)
         }
     };
-    let get_quote = {
+    let mut get_quote = {
         let base = base.clone();
         let amount = draft.amount.clone();
-        move |_| {
-            if password.read().is_empty() {
-                return state.toast("Enter the wallet password to get a quote.");
+        let name = name.clone();
+        move || {
+            let unlocked =
+                state.current_snapshot().is_some() && !preview_found_it_locked(&quote_task.peek());
+            if !unlocked && password.read().is_empty() {
+                return state.toast("Enter the wallet password to unlock it.");
             }
-            run_tool(quote_task, "get_swap_quote", base(&amount).build(), |_| {});
+            password_on_review.set(unlocked);
+            run_preview(
+                state,
+                quote_task,
+                &name,
+                "get_swap_quote",
+                base(&amount, false).build(),
+                (!unlocked).then(|| password.read().clone()),
+                |_| {},
+            );
         }
     };
+    // An unlocked wallet is quoted as soon as the review opens.
+    {
+        let mut get_quote = get_quote.clone();
+        use_hook(move || {
+            if known {
+                get_quote();
+            }
+        });
+    }
     let quote = quote_task.read().answer().cloned();
     let minimum = quote
         .as_ref()
@@ -597,8 +652,11 @@ pub fn SwapReviewSheet(draft: SwapDraft) -> Element {
         let floor = floor.clone();
         let sold = sold.clone();
         move |_| {
+            if password.read().is_empty() {
+                return state.toast("Enter the wallet password to approve.");
+            }
             let (draft, sold) = (draft.clone(), sold.clone());
-            let args = base(&sold).opt("min_receive", &floor).build();
+            let args = base(&sold, true).opt("min_receive", &floor).build();
             run_tool(swap_task, "swap_tokens", args, move |_| {
                 state.log(
                     ActivityKind::Swapped,
@@ -696,6 +754,10 @@ pub fn SwapReviewSheet(draft: SwapDraft) -> Element {
                             Notice { warn: true, "⚠  {w}" }
                         }
                         Notice { "Nothing is signed until you approve. The wallet fetches a fresh quote and refuses the swap if it would deliver less than the floor shown above (the minimum minus a 0.5% allowance for price movement)." }
+                        if *password_on_review.read() {
+                            PasswordField { value: password }
+                            p { class: "sub", "Approving unlocks {name} to sign this swap. It locks again right after." }
+                        }
                         TaskStatus { task: swap_task, label: "Swapping — this can take a minute…" }
                         button { class: "primary", disabled: busy || enough == Some(false), onclick: confirm, "Approve & swap" }
                         button { class: "secondary", disabled: busy, onclick: move |_| state.close(), "Cancel" }
@@ -707,10 +769,19 @@ pub fn SwapReviewSheet(draft: SwapDraft) -> Element {
                     Detail { label: "Wallet", value: name.clone() }
                     Detail { label: "Slippage", value: slippage_text.clone() }
                 }
-                p { class: "sub", "A quote needs your wallet unlocked for a moment. Nothing is signed yet." }
-                PasswordField { value: password }
+                if known {
+                    p { class: "sub", "The quote needs no password. You enter it when you approve the swap." }
+                } else {
+                    p { class: "sub", "The wallet is locked: your password unlocks it once for the quote, and approves the swap on the next screen. Nothing is signed yet." }
+                    PasswordField { value: password }
+                }
                 TaskStatus { task: quote_task, label: "Finding the best route…" }
-                button { class: "primary", disabled: busy, onclick: get_quote, "Get quote →" }
+                button {
+                    class: "primary",
+                    disabled: busy,
+                    onclick: move |_| get_quote(),
+                    if known { "Get quote →" } else { "Unlock & get quote →" }
+                }
             }
         }
     }

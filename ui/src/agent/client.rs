@@ -39,6 +39,8 @@ pub struct Ask {
     pub effort: Option<String>,
     pub system: &'static str,
     pub tools: Arc<Vec<ToolSpec>>,
+    /// Whether the provider's web tools are offered. Fixed for a chat.
+    pub web: bool,
     pub items: Vec<Item>,
 }
 
@@ -331,10 +333,12 @@ impl Client {
         let token = self.token(ask.provider)?;
         let (token, model, effort) = (token.expose(), &ask.model, ask.effort.as_deref());
         let request = match ask.provider {
-            Provider::Claude => {
-                claude::request(token, model, effort, ask.system, &ask.tools, &ask.items)
-            }
-            p => openai::request(p, token, model, effort, ask.system, &ask.tools, &ask.items),
+            Provider::Claude => claude::request(
+                token, model, effort, ask.system, &ask.tools, ask.web, &ask.items,
+            ),
+            p => openai::request(
+                p, token, model, effort, ask.system, &ask.tools, ask.web, &ask.items,
+            ),
         };
         let response = self.send(&request, stop)?;
         if response.status != 200 {
@@ -527,6 +531,7 @@ mod tests {
             effort: None,
             system: "s",
             tools: Arc::new(vec![]),
+            web: false,
             items: vec![Item::User("hello".into())],
         };
         let mut shown = String::new();

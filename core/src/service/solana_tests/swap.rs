@@ -231,6 +231,14 @@ fn programs_of(t: &Transaction) -> Vec<Pubkey> {
 }
 
 #[test]
+fn a_quote_from_the_public_view_matches_the_password_quote() {
+    let f = swap_fx(sol_to_usdc());
+    let q = quote_of(&f, &params()).unwrap();
+    let view = f.service.public_view("w", PW).unwrap();
+    assert_eq!(f.service.swap_quote_of_view(&view, &params()).unwrap(), q);
+}
+
+#[test]
 fn a_quote_reports_amounts_fees_and_the_simulated_outcome() {
     let f = swap_fx(sol_to_usdc());
     let v = quote_of(&f, &params()).unwrap();

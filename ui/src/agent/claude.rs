@@ -5,6 +5,7 @@ use agent_saifu_core::json::{self, Value};
 use super::http::Request;
 use super::model::*;
 use super::policy::ToolSpec;
+use super::web;
 
 const API: &str = "https://api.anthropic.com/v1";
 const VERSION: &str = "2026-10-21";
@@ -151,6 +152,7 @@ pub fn request(
     effort: Option<&str>,
     system: &str,
     tools: &[ToolSpec],
+    web: bool,
     items: &[Item],
 ) -> Request {
     let cache = || Value::object(vec![("type", Value::str("ephemeral"))]);
@@ -158,7 +160,7 @@ pub fn request(
         0 => MOST_OUTPUT,
         most => most.min(MOST_OUTPUT),
     };
-    let tools = tools
+    let mut tools: Vec<Value> = tools
         .iter()
         .map(|t| {
             Value::object(vec![
@@ -168,6 +170,9 @@ pub fn request(
             ])
         })
         .collect();
+    if web {
+        tools.extend(web::claude_tools(&model.id));
+    }
     let mut pairs = vec![
         ("model", Value::str(&model.id)),
         ("max_tokens", Value::Number(limit.to_string())),
@@ -226,7 +231,9 @@ impl Reader {
         match text_of(&v, "type") {
             "content_block_start" => {
                 let start = v.get("content_block").cloned().unwrap_or(Value::Null);
-                if text_of(&start, "type") == "text" && !self.blocks.is_empty() {
+                // Cited text comes in many blocks that make up one paragraph.
+                let after_text = self.blocks.last().is_some_and(|(b, _)| is_text(b));
+                if is_text(&start) && !self.blocks.is_empty() && !after_text {
                     on_text("\n\n");
                 }
                 on_text(text_of(&start, "text"));
@@ -249,6 +256,11 @@ impl Reader {
                     "thinking_delta" => append("thinking"),
                     "signature_delta" => append("signature"),
                     "input_json_delta" => input.push_str(text_of(delta, "partial_json")),
+                    "citations_delta" => {
+                        let mut cited = list_of(block, "citations").to_vec();
+                        cited.extend(delta.get("citation").cloned());
+                        set(block, "citations", Value::Array(cited));
+                    }
                     _ => {}
                 }
             }
@@ -279,6 +291,7 @@ impl Reader {
         let stop = match self.stop.as_deref() {
             Some("max_tokens" | "model_context_window_exceeded") => Stop::TooLong,
             Some("refusal") => Stop::Refused(self.reason),
+            Some("pause_turn") => Stop::Paused,
             _ => Stop::Done,
         };
         // After another model took over, only the text of the one that declined is kept.
@@ -287,25 +300,38 @@ impl Reader {
         let mut kept = vec![];
         let mut calls = vec![];
         let mut text: Vec<String> = vec![];
+        let mut joining = false;
         for (index, (mut b, input)) in self.blocks.into_iter().enumerate() {
             let before = takeover.is_some_and(|at| index <= at);
             if is(&b, "text") {
                 if text_of(&b, "text").is_empty() {
                     continue;
                 }
-                text.push(text_of(&b, "text").to_string());
-            } else if before {
+                match text.last_mut() {
+                    Some(last) if joining => last.push_str(text_of(&b, "text")),
+                    _ => text.push(text_of(&b, "text").to_string()),
+                }
+                joining = true;
+                kept.push(b);
                 continue;
-            } else if is(&b, "tool_use") {
-                let arguments = match input.trim() {
-                    "" => Ok(b.get("input").cloned().unwrap_or(Value::Object(vec![]))),
-                    json_text => match json::parse(json_text) {
-                        Ok(v @ Value::Object(_)) => Ok(v),
-                        _ => Err(input.clone()),
-                    },
-                };
+            }
+            joining = false;
+            if before {
+                continue;
+            }
+            let arguments = match input.trim() {
+                "" => Ok(b.get("input").cloned().unwrap_or(Value::Object(vec![]))),
+                json_text => match json::parse(json_text) {
+                    Ok(v @ Value::Object(_)) => Ok(v),
+                    _ => Err(input.clone()),
+                },
+            };
+            // The provider's own tools (web search) stream their input like the wallet's do.
+            if is(&b, "tool_use") || is(&b, "server_tool_use") {
                 let shown = arguments.clone().unwrap_or(Value::Object(vec![]));
                 set(&mut b, "input", shown);
+            }
+            if is(&b, "tool_use") {
                 calls.push(Call {
                     id: text_of(&b, "id").to_string(),
                     tool: text_of(&b, "name").to_string(),
@@ -327,6 +353,10 @@ impl Reader {
             stop,
         })
     }
+}
+
+fn is_text(block: &Value) -> bool {
+    text_of(block, "type") == "text"
 }
 
 pub fn explain(status: u16, body: &str) -> String {
@@ -403,7 +433,7 @@ mod tests {
             }]),
             Item::User("more".into()),
         ];
-        let body = request("k", &model(), Some("high"), "sys", &[], &items)
+        let body = request("k", &model(), Some("high"), "sys", &[], false, &items)
             .body
             .unwrap();
         let v = json::parse(&body).unwrap();
@@ -432,7 +462,7 @@ mod tests {
             max_output: 0,
             ..model()
         };
-        let r = request("k", &plain, Some("high"), "s", &[], &[]);
+        let r = request("k", &plain, Some("high"), "s", &[], false, &[]);
         let body = r.body.unwrap();
         for absent in ["effort", "thinking", "fallbacks"] {
             assert!(!body.contains(absent), "{absent}");
@@ -477,6 +507,62 @@ mod tests {
             panic!()
         };
         assert!(kept.iter().all(|b| text_of(b, "type") == "text"));
+    }
+
+    #[test]
+    fn web_searches_are_kept_whole_and_cited_text_stays_one_paragraph() {
+        let events = [
+            r#"{"type":"message_start","message":{"id":"msg_1"}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srv_1","name":"web_search","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"nami"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" fund\"}"}}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv_1","content":[{"type":"web_search_result","url":"https://nami.fund","title":"Nami","encrypted_content":"E"}]}}"#,
+            r#"{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Nami Fund "}}"#,
+            r#"{"type":"content_block_start","index":3,"content_block":{"type":"text","text":"","citations":[]}}"#,
+            r#"{"type":"content_block_delta","index":3,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location","url":"https://nami.fund","cited_text":"DTFs on Sui","encrypted_index":"I"}}}"#,
+            r#"{"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"sells funds on Sui."}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ];
+        let (step, shown) = read(&events);
+        assert_eq!(step.answer.text, "Nami Fund sells funds on Sui.");
+        assert_eq!(shown.trim(), "Nami Fund sells funds on Sui.");
+        assert!(
+            step.answer.calls.is_empty(),
+            "the provider ran the search itself"
+        );
+        let raw = step.answer.raw.unwrap();
+        let Value::Array(kept) = &raw.items else {
+            panic!()
+        };
+        assert_eq!(text_of(kept[0].get("input").unwrap(), "query"), "nami fund");
+        assert_eq!(text_of(&kept[1], "type"), "web_search_tool_result");
+        assert_eq!(list_of(&kept[3], "citations").len(), 1);
+
+        let paused = [
+            events[0],
+            events[1],
+            r#"{"type":"message_delta","delta":{"stop_reason":"pause_turn"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ];
+        assert_eq!(read(&paused).0.stop, Stop::Paused);
+    }
+
+    #[test]
+    fn web_tools_are_offered_only_in_chats_with_the_web() {
+        let tools = |web: bool| {
+            let body = request("k", &model(), None, "s", &[], web, &[])
+                .body
+                .unwrap();
+            let v = json::parse(&body).unwrap();
+            list_of(&v, "tools")
+                .iter()
+                .map(|t| text_of(t, "name").to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(tools(false).is_empty());
+        assert_eq!(tools(true), ["web_search", "web_fetch"]);
     }
 
     #[test]

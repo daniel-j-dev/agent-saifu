@@ -57,6 +57,16 @@ impl PublicView {
         }
     }
 
+    /// The blockchain of the wallet.
+    pub fn blockchain(&self) -> Blockchain {
+        match &self.kind {
+            Kind::Ethereum { .. } => Blockchain::Ethereum,
+            Kind::Sui { .. } => Blockchain::Sui,
+            Kind::Solana { .. } => Blockchain::Solana,
+            Kind::Bitcoin { .. } => Blockchain::Bitcoin,
+        }
+    }
+
     /// The address as the wallet shows it.
     pub fn address(&self) -> String {
         match &self.kind {
@@ -127,6 +137,61 @@ impl WalletService {
             Kind::Bitcoin { network, address } => {
                 self.bitcoin_balances_of(wallet, &self.bitcoin_session_for(*network, address)?)
             }
+        }
+    }
+
+    /// The same answer as `simulate_transaction`, with no password: a dry run from the view's
+    /// address on its network (Ethereum: the given chain). Nothing is signed; a Bitcoin answer
+    /// therefore has no txid and no measured size. `fee` is for Bitcoin only.
+    pub fn simulate_of_view(
+        &self,
+        view: &PublicView,
+        chain_id: Option<u64>,
+        params: &IntentParams,
+        fee: &BitcoinFee,
+    ) -> Result<Value, String> {
+        let wallet = view.wallet.clone();
+        match &view.kind {
+            Kind::Ethereum {
+                owner, networks, ..
+            } => {
+                let chain_id = chain_id.ok_or(
+                    "missing required argument 'chain_id' (required for Ethereum wallets)",
+                )?;
+                self.simulate_for(networks, owner, chain_id, params)
+            }
+            Kind::Sui { network, owner } => {
+                self.sui_simulate_for(wallet, &self.sui_session_for(*network, *owner)?, params)
+            }
+            Kind::Solana { network, owner } => self.solana_simulate_for(
+                wallet,
+                &self.solana_session_for(*network, *owner)?,
+                params,
+            ),
+            Kind::Bitcoin { network, address } => {
+                let Some((to, amount)) = Self::btc_transfer_params(params)? else {
+                    return Err("give 'to' and 'amount' to dry-run a payment".to_string());
+                };
+                let session = self.bitcoin_session_for(*network, address)?;
+                self.bitcoin_simulate_for(wallet, &session, to, amount, fee, None)
+            }
+        }
+    }
+
+    /// The same answer as `get_swap_quote`, with no password.
+    pub fn swap_quote_of_view(&self, view: &PublicView, p: &SwapParams) -> Result<Value, String> {
+        let wallet = view.wallet.clone();
+        match &view.kind {
+            Kind::Ethereum {
+                owner, networks, ..
+            } => self.swap_quote_for(wallet, networks, *owner, p),
+            Kind::Sui { network, owner } => {
+                self.sui_swap_quote_for(wallet, &self.sui_session_for(*network, *owner)?, p)
+            }
+            Kind::Solana { network, owner } => {
+                self.solana_swap_quote_for(wallet, &self.solana_session_for(*network, *owner)?, p)
+            }
+            Kind::Bitcoin { .. } => Err("Bitcoin wallets cannot swap".to_string()),
         }
     }
 

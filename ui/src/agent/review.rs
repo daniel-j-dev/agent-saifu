@@ -9,6 +9,9 @@ use crate::fmt::{MIN_RECEIVE_BUFFER_BPS, chain_symbol, humanize_key, reduce_by_b
 
 /// `Reading balances · Main`.
 pub fn doing(tool: &str, arguments: &Value) -> String {
+    if super::browse::is_tool(tool) {
+        return super::browse::label(tool, arguments);
+    }
     let what = match tool {
         super::manual::TOOL => "Reading the wallet's documentation",
         "list_wallets" => "Looking at your wallets",

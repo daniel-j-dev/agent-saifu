@@ -937,6 +937,62 @@ fn a_budget_too_low_for_the_transaction_is_never_signed_and_says_what_to_use() {
 }
 
 #[test]
+fn a_dry_run_from_the_public_view_needs_no_password() {
+    let f = funded();
+    let p = transfer_params("1");
+    let unlocked = f.service.sui_simulate_transaction("w", PW, &p).unwrap();
+    let view = f.service.public_view("w", PW).unwrap();
+    let fee = BitcoinFee::default();
+    assert_eq!(
+        f.service.simulate_of_view(&view, None, &p, &fee).unwrap(),
+        unlocked
+    );
+    assert_eq!(f.mock.post_count("executeTransaction"), 0);
+}
+
+#[test]
+fn the_toolbox_previews_from_the_tools_arguments_without_a_password() {
+    let f = funded();
+    let p = transfer_params("1");
+    let unlocked = f.service.sui_simulate_transaction("w", PW, &p).unwrap();
+    let view = f.service.public_view("w", PW).unwrap();
+    let toolbox = Toolbox::new(f.service);
+    let args = |extra: &str| {
+        let to = p.to.clone().unwrap();
+        json::parse(&format!(
+            r#"{{"wallet_name":"w","to":"{to}","asset":"native","amount":"1"{extra}}}"#
+        ))
+        .unwrap()
+    };
+    let preview = toolbox
+        .preview(&view, "simulate_transaction", &args(""))
+        .unwrap();
+    assert_eq!(preview, unlocked);
+    let same_network = format!(r#","network":"{}""#, view.network().unwrap());
+    assert!(
+        toolbox
+            .preview(&view, "simulate_transaction", &args(&same_network))
+            .is_ok()
+    );
+    let other = r#","network":"devnet""#;
+    let err = toolbox
+        .preview(&view, "simulate_transaction", &args(other))
+        .unwrap_err();
+    assert!(err.contains("current network"), "{err}");
+    let err = toolbox
+        .preview(&view, "simulate_transaction", &args(r#","chain_id":1"#))
+        .unwrap_err();
+    assert!(err.contains("chain"), "{err}");
+    let err = toolbox.preview(&view, "send_asset", &args("")).unwrap_err();
+    assert!(err.contains("cannot be previewed"), "{err}");
+    assert!(
+        toolbox
+            .preview(&view, "simulate_transaction", &Value::Null)
+            .is_err()
+    );
+}
+
+#[test]
 fn estimating_and_simulating_with_a_gas_budget() {
     let f = funded();
     let params = IntentParams {
@@ -1795,6 +1851,18 @@ fn without_an_independent_price_a_swap_needs_min_receive() {
         ..swap_params()
     };
     assert!(f.service.sui_swap_tokens("w", PW, &with_floor).is_ok());
+}
+
+#[test]
+fn a_quote_from_the_public_view_matches_the_password_quote() {
+    let f = swap_service(swap_node(955_000), Some(fee()));
+    let q = f.service.sui_swap_quote("w", PW, &swap_params()).unwrap();
+    let view = f.service.public_view("w", PW).unwrap();
+    assert_eq!(
+        f.service.swap_quote_of_view(&view, &swap_params()).unwrap(),
+        q
+    );
+    assert_eq!(f.mock.post_count("executeTransaction"), 0);
 }
 
 #[test]

@@ -1462,8 +1462,19 @@ impl WalletService {
         params: &IntentParams,
     ) -> Result<Value, String> {
         let (_record, contents) = self.unlock(name, password)?;
-        let network = Self::network_of(&contents, chain_id)?;
-        let owner = contents.address()?;
+        self.simulate_for(&contents.networks, &contents.address()?, chain_id, params)
+    }
+
+    /// `simulate_transaction` for an address, which needs no key.
+    pub(crate) fn simulate_for(
+        &self,
+        networks: &[Network],
+        owner: &Address,
+        chain_id: u64,
+        params: &IntentParams,
+    ) -> Result<Value, String> {
+        let network = Self::network_in(networks, chain_id)?;
+        let owner = *owner;
         let rpc = ops::connect(&*self.http, &network)?;
         let (intent, max) = self.resolve_intent(&rpc, &network, &owner, params)?;
         let priced = max.as_ref().and_then(|m| m.native.as_ref());
@@ -1797,6 +1808,10 @@ impl WalletService {
 
     /// Validates the chain choice and returns the network to swap on.
     fn swap_network(contents: &VaultContents, p: &SwapParams) -> Result<Network, String> {
+        Self::swap_network_in(&contents.networks, p)
+    }
+
+    fn swap_network_in(networks: &[Network], p: &SwapParams) -> Result<Network, String> {
         if p.from_chain_id != p.to_chain_id {
             return Err(format!(
                 "cross-chain swaps are not supported: OpenOcean's API only swaps within one chain (from chain {} to chain {} was requested). Swap on the origin chain into the token you want instead",
@@ -1809,7 +1824,7 @@ impl WalletService {
                 p.from_chain_id
             ));
         }
-        Self::network_of(contents, p.from_chain_id)
+        Self::network_in(networks, p.from_chain_id)
     }
 
     fn read_state(&self, rpc: &RpcClient<'_>, prep: &PreparedSwap) -> Result<ChainState, String> {
@@ -1863,9 +1878,20 @@ impl WalletService {
         p: &SwapParams,
     ) -> Result<Value, String> {
         let (record, contents) = self.unlock(name, password)?;
-        let network = Self::swap_network(&contents, p)?;
+        self.swap_quote_for(record.name, &contents.networks, contents.address()?, p)
+    }
+
+    /// `get_swap_quote` for an address, which needs no key.
+    pub(crate) fn swap_quote_for(
+        &self,
+        wallet: String,
+        networks: &[Network],
+        owner: Address,
+        p: &SwapParams,
+    ) -> Result<Value, String> {
+        let network = Self::swap_network_in(networks, p)?;
         let rpc = ops::connect(&*self.http, &network)?;
-        let prep = self.prepare_swap(&rpc, &network, contents.address()?, p)?;
+        let prep = self.prepare_swap(&rpc, &network, owner, p)?;
         let state = self.read_state(&rpc, &prep)?;
         let quote = self.fetch_quote(&prep)?;
         let report = swap::quote_report(
@@ -1880,7 +1906,7 @@ impl WalletService {
         );
         Ok(merge(
             Self::with_swap_max(report, &prep),
-            vec![("wallet", Value::String(record.name))],
+            vec![("wallet", Value::String(wallet))],
         ))
     }
 
@@ -3254,6 +3280,36 @@ mod tests {
     }
 
     #[test]
+    fn a_dry_run_from_the_public_view_needs_no_password() {
+        let f = l2_fixture();
+        create(&f, "w");
+        f.service.add_network("w", PW, base_network()).unwrap();
+        let p = IntentParams {
+            to: Some(to_checksum(&[0x22; 20])),
+            value: Some("0.1".into()),
+            ..Default::default()
+        };
+        let unlocked = f.service.simulate_transaction("w", PW, 8453, &p).unwrap();
+        let view = f.service.public_view("w", PW).unwrap();
+        let fee = BitcoinFee::default();
+        let preview = f
+            .service
+            .simulate_of_view(&view, Some(8453), &p, &fee)
+            .unwrap();
+        assert_eq!(preview, unlocked);
+        let err = f
+            .service
+            .simulate_of_view(&view, None, &p, &fee)
+            .unwrap_err();
+        assert!(err.contains("chain_id"), "{err}");
+        assert!(
+            !f.router
+                .sent_methods()
+                .contains(&"eth_sendRawTransaction".to_string())
+        );
+    }
+
+    #[test]
     fn estimate_and_simulate_work_without_sending() {
         let f = l2_fixture();
         create(&f, "w");
@@ -3646,6 +3702,14 @@ mod swap_tests {
     }
 
     // ---- quotes ----
+
+    #[test]
+    fn a_quote_from_the_public_view_matches_the_password_quote() {
+        let f = setup(&Oo::usdc_to_eth(), true);
+        let q = f.service.get_swap_quote("w", PW, &params()).unwrap();
+        let view = f.service.public_view("w", PW).unwrap();
+        assert_eq!(f.service.swap_quote_of_view(&view, &params()).unwrap(), q);
+    }
 
     #[test]
     fn quote_shows_expected_amount_and_fees_and_sends_nothing() {

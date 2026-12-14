@@ -1128,18 +1128,28 @@ impl WalletService {
     ) -> Result<Value, String> {
         let (record, vault) = self.unlock_sui(name, password)?;
         let s = self.sui_session(&vault)?;
+        self.sui_simulate_for(record.name, &s, params)
+    }
+
+    /// `sui_simulate_transaction` for an address, which needs no key.
+    pub(super) fn sui_simulate_for(
+        &self,
+        wallet: String,
+        s: &Session<'_>,
+        params: &IntentParams,
+    ) -> Result<Value, String> {
         let DryRun {
             effects,
             description,
             budget,
             transfer,
-        } = self.sui_dry_run(&s, params)?;
+        } = self.sui_dry_run(s, params)?;
         let mut pairs = vec![
-            ("wallet", Value::String(record.name)),
+            ("wallet", Value::String(wallet)),
             ("network", Value::str(s.network.id())),
             ("success", Value::Bool(effects.success)),
             ("gas_budget_mist", Value::Number(budget.to_string())),
-            ("result", Self::sui_effects_json(&s, &effects)),
+            ("result", Self::sui_effects_json(s, &effects)),
             (
                 "note",
                 Value::str(

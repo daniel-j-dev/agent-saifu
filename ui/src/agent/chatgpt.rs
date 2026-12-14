@@ -158,9 +158,16 @@ fn read_callback(request_line: &str, attempt: &Attempt) -> Option<Result<Callbac
     })
 }
 
+/// The Saifu mark for the sign-in page in the user's browser.
+const LOGO: &str = concat!(
+    "<span style=\"display:inline-block;width:1.1em;height:1.1em;vertical-align:-0.18em;margin-right:0.3em\">",
+    include_str!("../../assets/icons/saifu.svg"),
+    "</span>"
+);
+
 fn reply(mut stream: TcpStream, status: &str, message: &str) {
     let page = format!(
-        "<!doctype html><meta charset=utf-8><title>Saifu</title><body style=\"font:18px system-ui;margin:20vh auto;max-width:22em;text-align:center;color:#18392e\"><h1>◈ saifu</h1><p>{message}</p>"
+        "<!doctype html><meta charset=utf-8><title>Saifu</title><body style=\"font:18px system-ui;margin:20vh auto;max-width:22em;text-align:center;color:#18392e\"><h1>{LOGO}saifu</h1><p>{message}</p>"
     );
     let _ = stream.write_all(
         format!(

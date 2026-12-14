@@ -31,6 +31,11 @@ pub const TOKEN_ICONS: &str = "ui_token_icons";
 pub const IMAGE: &str = "ui_image";
 /// The objects of a Sui wallet that was unlocked before.
 pub const OBJECTS: &str = "ui_objects";
+/// Previews a payment (`simulate_transaction`) or a swap (`get_swap_quote`) of an unlocked
+/// wallet without its password: `wallet_name`, `tool` and the tool's `arguments`.
+pub const PREVIEW: &str = "ui_preview";
+/// What `PREVIEW` and the other password-free calls answer for a wallet that is still locked.
+pub const LOCKED: &str = "This wallet is locked. Enter its password once to unlock it.";
 /// The wallet's tools as the agent's model gets them.
 pub const AGENT_TOOLS: &str = "ui_agent_tools";
 /// Turns the agent on or off (`on`) for the wallet. It starts off, refuses every call of the agent
@@ -293,8 +298,8 @@ mod real {
 
     use super::{
         AGENT_CALL, AGENT_GRANT, AGENT_HOLDS_PASSWORD, AGENT_REVOKE, AGENT_SWITCH, AGENT_TOOLS,
-        CallResult, FORGET, OBJECTS, REFRESH, SWITCH_NETWORK, TOKEN_ICONS, UNLOCK, data_dir,
-        decode,
+        CallResult, FORGET, LOCKED, OBJECTS, PREVIEW, REFRESH, SWITCH_NETWORK, TOKEN_ICONS, UNLOCK,
+        data_dir, decode,
     };
     use crate::agent::policy::{self, Grants, Permission};
     use crate::tokens::{Net, TokenSearch, hits_value};
@@ -572,17 +577,20 @@ mod real {
                 REFRESH => {
                     let wallet = wallet_arg(args)?;
                     let views = self.views.borrow();
-                    let view = views
-                        .get(wallet)
-                        .ok_or("This wallet is locked. Enter its password once to unlock it.")?;
+                    let view = views.get(wallet).ok_or(LOCKED)?;
                     toolbox.service().balances_of_view(view)
+                }
+                PREVIEW => {
+                    let wallet = wallet_arg(args)?;
+                    let views = self.views.borrow();
+                    let view = views.get(wallet).ok_or(LOCKED)?;
+                    let arguments = args.get("arguments").ok_or("missing arguments")?;
+                    toolbox.preview(view, text_arg(args, "tool"), arguments)
                 }
                 OBJECTS => {
                     let wallet = wallet_arg(args)?;
                     let views = self.views.borrow();
-                    let view = views
-                        .get(wallet)
-                        .ok_or("This wallet is locked. Enter its password once to unlock it.")?;
+                    let view = views.get(wallet).ok_or(LOCKED)?;
                     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20);
                     toolbox.service().objects_of_view(
                         view,

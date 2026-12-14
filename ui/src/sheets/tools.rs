@@ -375,7 +375,7 @@ pub fn AboutSheet() -> Element {
     rsx! {
         SheetFrame { title: "Small wallet. Big freedom.",
             div { class: "empty",
-                div { class: "agent-mark", "◈" }
+                div { class: "logo-hero", Logo { size: 72 } }
                 h2 { "agent-saifu" }
                 p { class: "sub gap",
                     "All-in-one crypto wallet for agents."

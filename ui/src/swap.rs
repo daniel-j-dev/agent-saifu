@@ -228,7 +228,8 @@ pub fn SwapPage() -> Element {
         div { class: "row between gap-b",
             button { class: "pill", onclick: move |_| state.open(Sheet::Wallets),
                 span { class: "dot" }
-                "{wallet_name} ⌄"
+                "{wallet_name}"
+                Caret {}
             }
             button { class: "icon-btn", aria_label: "Swap settings", onclick: move |_| state.open(Sheet::Slippage), "⚙" }
         }

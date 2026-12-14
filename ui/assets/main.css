@@ -65,6 +65,9 @@ header {
   justify-content: space-between;
 }
 .wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
   border: 0;
   background: none;
   font-family: Manrope, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -78,7 +81,7 @@ header {
   display: inline-block;
   vertical-align: middle;
   letter-spacing: 1px;
-  margin-left: 10px;
+  margin-left: 1px;
   color: #8d978a;
 }
 .icon-btn {
@@ -197,6 +200,49 @@ h3 {
   width: 30px;
   height: 30px;
   font-size: 14px;
+}
+/* The chevron after a button's text, centred on its capital letters. */
+.caret {
+  display: inline-block;
+  width: 0.8em;
+  height: 0.8em;
+  margin-left: 0.3em;
+  vertical-align: 0;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: none;
+}
+/* In flex rows the chevron is centred on the line, which sits below the letters' middle. */
+.picker-caret {
+  display: flex;
+  align-items: center;
+}
+.pill .caret,
+.picker-caret .caret {
+  margin-left: 0;
+  position: relative;
+  top: -0.1em;
+}
+.privacy-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+.privacy-btn svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+}
+.privacy-btn svg .dot {
+  fill: currentColor;
+  stroke: none;
 }
 .balance {
   font-family: Manrope, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -884,7 +930,29 @@ nav button.active .navicon {
   letter-spacing: -1px;
   font-weight: 700;
 }
-.brand span {
+.brand-name {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.logo {
+  display: block;
+  flex: none;
+}
+.logo-hero {
+  display: flex;
+  justify-content: center;
+  margin: 0 auto 20px;
+}
+.logo-hero .logo {
+  border-radius: 24px;
+  box-shadow: 0 10px 30px #254c3933;
+}
+.listicon.logo-icon {
+  background: none;
+  padding: 0;
+}
+.brand > span:not(.brand-name) {
   display: block;
   font-size: 8px;
   letter-spacing: 2px;
@@ -1562,8 +1630,61 @@ select {
   white-space: nowrap;
 }
 .chat-bar .icon-btn {
-  margin-left: auto;
   flex: none;
+}
+.chat-bar .spacer {
+  flex: 1;
+}
+/* The chat bar over the chat, once it has scrolled away: a small toggle, and the bar below it. */
+.chat-float {
+  position: fixed;
+  top: max(10px, env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  width: 100%;
+  max-width: 460px;
+  padding: 0 20px;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+}
+.chat-float > * {
+  pointer-events: auto;
+}
+.chat-float-panel {
+  width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  padding: 10px 12px;
+  box-shadow: 0 10px 30px #18392e24;
+}
+.chat-float-panel .chat-bar {
+  margin-bottom: 0;
+}
+.chat-float-toggle {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: #fff;
+  font-size: 16px;
+  line-height: 1;
+  box-shadow: 0 4px 14px #18392e1f;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+.chat-float-toggle .chevron {
+  display: block;
+  transition: transform 0.15s ease;
+}
+.chat-float-toggle .chevron.open {
+  transform: rotate(180deg);
 }
 .agent-chat {
   display: flex;

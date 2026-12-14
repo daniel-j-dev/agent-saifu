@@ -12,7 +12,7 @@ use crate::sheets::SheetHost;
 use crate::state::{AppState, Sheet, Tab};
 use crate::swap::SwapPage;
 use crate::tx::{RequestPopup, TransactionScreen};
-use crate::widgets::press_primary_on_enter;
+use crate::widgets::{Logo, press_primary_on_enter};
 
 const STYLE: &str = include_str!("../assets/main.css");
 const POLL_EVERY: Duration = Duration::from_secs(3);
@@ -51,13 +51,11 @@ pub fn App() -> Element {
         style { dangerous_inner_html: STYLE }
         div { class: "desktop-note",
             div { class: "brand",
-                "◈ saifu"
+                span { class: "brand-name",
+                    Logo { size: 34 }
+                    "saifu"
+                }
                 span { "YOUR KEYS. YOUR CALL." }
-            }
-            p {
-                "A little wallet."
-                br {}
-                "A world of possibility."
             }
             div { class: "note-foot", "SELF-CUSTODY · AGENT READY" }
         }
@@ -65,7 +63,8 @@ pub fn App() -> Element {
             RequestPopup {}
             header {
                 button { class: "wordmark", aria_label: "Home", onclick: move |_| state.go(Tab::Wallet),
-                    "◈ saifu"
+                    Logo { size: 30 }
+                    "saifu"
                     span { "ウォレット" }
                 }
                 div { class: "header-actions",

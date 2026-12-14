@@ -6,6 +6,7 @@ use agent_saifu_core::json::{self, Value};
 use super::http::Request;
 use super::model::*;
 use super::policy::ToolSpec;
+use super::web;
 
 const API: &str = "https://api.openai.com/v1";
 const NAMESPACE: &str = "wallet";
@@ -144,6 +145,7 @@ fn input(provider: Provider, model: &str, items: &[Item]) -> Value {
     Value::Array(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn request(
     provider: Provider,
     token: &str,
@@ -151,6 +153,7 @@ pub fn request(
     effort: Option<&str>,
     system: &str,
     tools: &[ToolSpec],
+    web: bool,
     items: &[Item],
 ) -> Request {
     let functions: Vec<Value> = tools
@@ -166,7 +169,7 @@ pub fn request(
             ])
         })
         .collect();
-    let tools = match provider {
+    let mut tools = match provider {
         Provider::ChatGpt => vec![Value::object(vec![
             ("type", Value::str("namespace")),
             ("name", Value::str(NAMESPACE)),
@@ -175,6 +178,9 @@ pub fn request(
         ])],
         _ => functions,
     };
+    if web {
+        tools.push(web::openai_tool());
+    }
     let mut pairs = vec![
         ("model", Value::str(&model.id)),
         ("instructions", Value::str(system)),
@@ -283,6 +289,8 @@ impl Reader {
                 }
                 // Without its encrypted content OpenAI could not find the reasoning again.
                 "reasoning" if !text_of(&item, "encrypted_content").is_empty() => {}
+                // The provider searched itself; it wants the search back with the reasoning.
+                "web_search_call" => {}
                 _ => continue,
             }
             kept.push(item);
@@ -381,7 +389,16 @@ mod tests {
     }
 
     fn body(provider: Provider, model: &Model, items: &[Item]) -> Value {
-        let r = request(provider, "t", model, Some("low"), "sys", &[tool()], items);
+        let r = request(
+            provider,
+            "t",
+            model,
+            Some("low"),
+            "sys",
+            &[tool()],
+            false,
+            items,
+        );
         json::parse(&r.body.unwrap()).unwrap()
     }
 
@@ -438,6 +455,33 @@ mod tests {
         }
         let v = body(Provider::OpenAi, &model(), &[]);
         assert_eq!(text_of(&list_of(&v, "tools")[0], "type"), "function");
+    }
+
+    #[test]
+    fn web_search_is_offered_only_in_chats_with_the_web_and_kept_with_the_answer() {
+        for provider in [Provider::ChatGpt, Provider::OpenAi] {
+            let kinds = |web: bool| {
+                let r = request(provider, "t", &model(), None, "s", &[tool()], web, &[]);
+                let v = json::parse(&r.body.unwrap()).unwrap();
+                list_of(&v, "tools")
+                    .iter()
+                    .map(|t| text_of(t, "type").to_string())
+                    .collect::<Vec<_>>()
+            };
+            assert!(!kinds(false).contains(&"web_search".to_string()));
+            assert_eq!(kinds(true).last().map(String::as_str), Some("web_search"));
+        }
+        let events = [
+            r#"{"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"nami fund"}}}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"Found it","annotations":[]}]}}"#,
+            r#"{"type":"response.completed","response":{"output":[]}}"#,
+        ];
+        let step = read(&events).unwrap();
+        assert_eq!(step.answer.text, "Found it");
+        let Value::Array(kept) = step.answer.raw.unwrap().items else {
+            panic!()
+        };
+        assert_eq!(text_of(&kept[0], "type"), "web_search_call");
     }
 
     #[test]

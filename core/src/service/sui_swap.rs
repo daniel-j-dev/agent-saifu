@@ -380,17 +380,27 @@ impl WalletService {
     ) -> Result<Value, String> {
         let (record, vault) = self.unlock_sui(name, password)?;
         let s = self.sui_session(&vault)?;
-        let plan = self.sui_swap_plan(&s, p)?;
+        self.sui_swap_quote_for(record.name, &s, p)
+    }
+
+    /// `sui_swap_quote` for an address, which needs no key.
+    pub(super) fn sui_swap_quote_for(
+        &self,
+        wallet: String,
+        s: &Session<'_>,
+        p: &SwapParams,
+    ) -> Result<Value, String> {
+        let plan = self.sui_swap_plan(s, p)?;
         let sufficient = plan.spend.total() >= u128::from(plan.amount);
         let dry_run = if sufficient {
-            match self.sui_swap_prepare(&s, &plan) {
+            match self.sui_swap_prepare(s, &plan) {
                 Ok(prepared) => {
                     let received = Self::sui_swap_received(&plan, &s.owner, &prepared);
                     Value::object(vec![
                         ("success", Value::Bool(true)),
                         (
                             "gas",
-                            Self::sui_effects_json(&s, &prepared.simulation)
+                            Self::sui_effects_json(s, &prepared.simulation)
                                 .get("gas")
                                 .cloned()
                                 .unwrap_or(Value::Null),
@@ -415,11 +425,11 @@ impl WalletService {
                 ("error", Value::str("not attempted: insufficient balance")),
             ])
         };
-        let report = self.sui_swap_report(&plan, &s, dry_run, self.cetus.fee.as_ref());
+        let report = self.sui_swap_report(&plan, s, dry_run, self.cetus.fee.as_ref());
         Ok(merge(
             report,
             vec![
-                ("wallet", Value::String(record.name)),
+                ("wallet", Value::String(wallet)),
                 (
                     "note",
                     Value::str(

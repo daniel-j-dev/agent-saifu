@@ -607,7 +607,9 @@ impl WalletService {
 
     // ---- estimating and simulating --------------------------------------------------------------
 
-    fn btc_transfer_params(params: &IntentParams) -> Result<Option<(&str, &str)>, String> {
+    pub(super) fn btc_transfer_params(
+        params: &IntentParams,
+    ) -> Result<Option<(&str, &str)>, String> {
         if params.value.is_some() || params.data.is_some() || params.transaction_bytes.is_some() {
             return Err("Bitcoin has no smart contracts: 'value', 'data' and 'transaction_bytes' are not used; give 'to' and 'amount'".to_string());
         }
@@ -711,14 +713,33 @@ impl WalletService {
         };
         let (record, vault) = self.unlock_bitcoin(name, password)?;
         let s = self.bitcoin_session(&vault)?;
-        let mut pairs = vec![("wallet", Value::String(record.name))];
-        match self.btc_prepare(&s, to, amount, fee) {
+        self.bitcoin_simulate_for(record.name, &s, to, amount, fee, Some(&vault))
+    }
+
+    /// `bitcoin_simulate_transaction` for an address. Without the vault nothing is signed, so
+    /// the answer has no txid and no measured size; the amounts, coins and fee are the same.
+    pub(super) fn bitcoin_simulate_for(
+        &self,
+        wallet: String,
+        s: &BtcSession<'_>,
+        to: &str,
+        amount: &str,
+        fee: &BitcoinFee,
+        vault: Option<&BitcoinVault>,
+    ) -> Result<Value, String> {
+        let mut pairs = vec![("wallet", Value::String(wallet))];
+        match self.btc_prepare(s, to, amount, fee) {
             Ok(prepared) => {
-                let signed = self.btc_sign(&s, &vault, &prepared)?;
+                let signed = match vault {
+                    Some(vault) => Some(self.btc_sign(s, vault, &prepared)?),
+                    None => None,
+                };
                 let balance = prepared.plan.inputs.iter().map(|u| u.value).sum::<u64>();
                 pairs.push(("would_succeed", Value::Bool(true)));
-                pairs.extend(self.btc_transfer_fields(&s, &prepared));
-                pairs.push(("txid", Value::String(signed.txid.clone())));
+                pairs.extend(self.btc_transfer_fields(s, &prepared));
+                if let Some(signed) = &signed {
+                    pairs.push(("txid", Value::String(signed.txid.clone())));
+                }
                 pairs.push((
                     "wallet_balance_change",
                     Value::String(format_signed_btc(-i128::from(
@@ -728,14 +749,19 @@ impl WalletService {
                 pairs.push(("coins_selected_btc", Value::String(format_btc(balance))));
                 pairs.push(("replaceable", Value::Bool(true)));
                 pairs.push(("lock_time", num(prepared.tip)));
-                pairs.push(("actual_vsize", num(signed.vsize)));
+                if let Some(signed) = &signed {
+                    pairs.push(("actual_vsize", num(signed.vsize)));
+                }
                 let warnings = Self::btc_warnings(&prepared);
                 if !warnings.is_empty() {
                     pairs.push(("warnings", warnings_json(warnings)));
                 }
                 pairs.push((
                     "note",
-                    Value::str("Bitcoin has no execution to dry-run: the transaction was built, signed in memory and checked (amounts, dust and fee limits, signatures verified) but not sent, and the signed copy was discarded. The coins and fee rate are re-chosen when you send."),
+                    Value::str(match signed {
+                        Some(_) => "Bitcoin has no execution to dry-run: the transaction was built, signed in memory and checked (amounts, dust and fee limits, signatures verified) but not sent, and the signed copy was discarded. The coins and fee rate are re-chosen when you send.",
+                        None => "Bitcoin has no execution to dry-run: the transaction was built and checked (amounts, dust and fee limits) but not signed or sent. The coins and fee rate are re-chosen when you send.",
+                    }),
                 ));
             }
             Err(PrepareError::Refused(reason)) => {

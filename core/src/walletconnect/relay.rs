@@ -28,6 +28,13 @@ pub const RELAY_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
+/// How often the connection is checked with a WebSocket ping.
+const PING_EVERY: Duration = Duration::from_secs(20);
+/// A connection that has said nothing for this long, pings included, is dead: networks and
+/// sleeping computers drop connections without closing them, and nothing would arrive on it.
+const SILENCE_LIMIT: Duration = Duration::from_secs(45);
+/// Rounds of fetching what was missed while offline, at most.
+const MAX_FETCH_ROUNDS: u32 = 10;
 const INBOUND_QUEUE: usize = 512;
 const MAX_PENDING: usize = 256;
 const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -283,8 +290,14 @@ struct Worker {
     topics: HashSet<String>,
     subscription_ids: HashMap<String, String>,
     pending: HashMap<u64, (Pending, Option<String>)>,
+    /// Requests for messages published while this client was not listening, with their round.
+    fetches: HashMap<u64, u32>,
     next_id: u64,
     retry_at: Instant,
+    heard_at: Instant,
+    pinged_at: Instant,
+    ping_every: Duration,
+    silence_limit: Duration,
 }
 
 fn request_json(id: u64, method: &str, params: Value) -> String {
@@ -306,6 +319,7 @@ impl Worker {
     fn drop_socket(&mut self, reason: &str) {
         self.socket = None;
         self.subscription_ids.clear();
+        self.fetches.clear();
         self.retry_at = Instant::now() + RECONNECT_DELAY;
         for (_, (pending, _)) in self.pending.drain() {
             if let Some(reply) = pending.reply {
@@ -320,11 +334,71 @@ impl Worker {
         }
         let socket = connect(&self.config)?;
         self.socket = Some(socket);
+        self.heard_at = Instant::now();
+        self.pinged_at = Instant::now();
         let topics: Vec<String> = self.topics.iter().cloned().collect();
-        for topic in topics {
-            self.send_subscribe(&topic, None)?;
+        for topic in &topics {
+            self.send_subscribe(topic, None)?;
         }
-        Ok(())
+        // What dapps sent while the connection was down.
+        self.send_fetch(topics, 1)
+    }
+
+    /// Asks the relay for messages on `topics` that this client has not received.
+    fn send_fetch(&mut self, topics: Vec<String>, round: u32) -> Result<(), String> {
+        if topics.is_empty() || round > MAX_FETCH_ROUNDS {
+            return Ok(());
+        }
+        let id = self.new_id();
+        self.fetches.insert(id, round);
+        let params = Value::object(vec![(
+            "topics",
+            Value::Array(topics.into_iter().map(Value::String).collect()),
+        )]);
+        self.send_text(request_json(id, "irn_batchFetchMessages", params))
+    }
+
+    /// Hands a message from the relay to the manager, if it is on one of our topics.
+    fn deliver(&mut self, data: &Value) {
+        let (Some(topic), Some(message)) = (
+            data.get("topic").and_then(Value::as_str),
+            data.get("message").and_then(Value::as_str),
+        ) else {
+            return;
+        };
+        if !self.topics.contains(topic) {
+            return;
+        }
+        let tag = data.get("tag").and_then(Value::as_u64).unwrap_or(0);
+        // A full queue means nobody is listening; dropping beats blocking the socket.
+        let _ = self.inbound.try_send(Inbound {
+            topic: topic.to_string(),
+            message: message.to_string(),
+            tag,
+        });
+    }
+
+    /// Pings a quiet connection, and drops one that stopped answering so that it is opened again.
+    fn keep_alive(&mut self) {
+        if self.socket.is_none() {
+            return;
+        }
+        if self.heard_at.elapsed() >= self.silence_limit {
+            self.drop_socket("the relay stopped answering");
+            // Reconnect at once: dapps may be waiting.
+            self.retry_at = Instant::now();
+            return;
+        }
+        if self.pinged_at.elapsed() >= self.ping_every {
+            self.pinged_at = Instant::now();
+            let sent = match self.socket.as_mut() {
+                Some(socket) => socket.send(Message::Ping(Vec::new().into())),
+                None => return,
+            };
+            if let Err(e) = sent {
+                self.drop_socket(&e.to_string());
+            }
+        }
     }
 
     fn send_text(&mut self, text: String) -> Result<(), String> {
@@ -383,7 +457,10 @@ impl Worker {
                 self.topics.insert(topic.clone());
                 if let Err(e) = self.send_subscribe(&topic, Some(reply.clone())) {
                     let _ = reply.send(Err(e));
+                    return;
                 }
+                // Messages sent before this subscription, such as a reconnecting dapp's.
+                let _ = self.send_fetch(vec![topic], 1);
             }
             Command::Unsubscribe { topic } => {
                 self.topics.remove(&topic);
@@ -438,6 +515,10 @@ impl Worker {
         let Some(id) = doc.get("id").and_then(Value::as_u64) else {
             return;
         };
+        if let Some(round) = self.fetches.remove(&id) {
+            self.handle_fetched(&doc, round);
+            return;
+        }
         let Some((pending, topic)) = self.pending.remove(&id) else {
             return;
         };
@@ -466,6 +547,25 @@ impl Worker {
         }
     }
 
+    /// The answer to `irn_batchFetchMessages`; an error only means there is nothing to fetch.
+    fn handle_fetched(&mut self, doc: &Value, round: u32) {
+        let Some(result) = doc.get("result") else {
+            return;
+        };
+        let messages = result
+            .get("messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for message in &messages {
+            self.deliver(message);
+        }
+        if result.get("hasMore") == Some(&Value::Bool(true)) && !messages.is_empty() {
+            let topics: Vec<String> = self.topics.iter().cloned().collect();
+            let _ = self.send_fetch(topics, round + 1);
+        }
+    }
+
     fn handle_subscription(&mut self, doc: &Value) {
         let Some(id) = doc.get("id") else { return };
         let ack = Value::object(vec![
@@ -474,34 +574,29 @@ impl Worker {
             ("result", Value::Bool(true)),
         ]);
         let _ = self.send_text(ack.to_json());
-        let Some(data) = doc.get("params").and_then(|p| p.get("data")) else {
+        let Some(data) = doc.get("params").and_then(|p| p.get("data")).cloned() else {
             return;
         };
-        let (Some(topic), Some(message)) = (
-            data.get("topic").and_then(Value::as_str),
-            data.get("message").and_then(Value::as_str),
-        ) else {
-            return;
-        };
-        if !self.topics.contains(topic) {
-            return;
-        }
-        let tag = data.get("tag").and_then(Value::as_u64).unwrap_or(0);
-        // A full queue means nobody is listening; dropping beats blocking the socket.
-        let _ = self.inbound.try_send(Inbound {
-            topic: topic.to_string(),
-            message: message.to_string(),
-            tag,
-        });
+        self.deliver(&data);
     }
 
     fn read_once(&mut self) {
         let Some(socket) = self.socket.as_mut() else {
             return;
         };
-        match socket.read() {
+        let read = socket.read();
+        if read.is_ok() {
+            self.heard_at = Instant::now();
+        }
+        match read {
             Ok(Message::Text(text)) => self.handle_text(text.as_str()),
             Ok(Message::Close(_)) => self.drop_socket("closed by the relay"),
+            // Answers to the relay's own pings go out with the next write.
+            Ok(Message::Ping(_)) => {
+                if let Some(Err(e)) = self.socket.as_mut().map(|s| s.flush()) {
+                    self.drop_socket(&e.to_string());
+                }
+            }
             Ok(_) => {}
             Err(tungstenite::Error::Io(e))
                 if matches!(
@@ -540,6 +635,7 @@ impl Worker {
                 thread::sleep(POLL_INTERVAL);
                 continue;
             }
+            self.keep_alive();
             self.read_once();
         }
     }
@@ -553,6 +649,15 @@ pub struct WsRelay {
 
 impl WsRelay {
     pub fn new(config: RelayConfig) -> WsRelay {
+        WsRelay::with_heartbeat(config, PING_EVERY, SILENCE_LIMIT)
+    }
+
+    /// Tests use short times; the real ones are `PING_EVERY` and `SILENCE_LIMIT`.
+    fn with_heartbeat(
+        config: RelayConfig,
+        ping_every: Duration,
+        silence_limit: Duration,
+    ) -> WsRelay {
         let (commands, command_rx) = mpsc::channel();
         let (inbound_tx, inbound) = mpsc::sync_channel(INBOUND_QUEUE);
         let worker = Worker {
@@ -563,8 +668,13 @@ impl WsRelay {
             topics: HashSet::new(),
             subscription_ids: HashMap::new(),
             pending: HashMap::new(),
+            fetches: HashMap::new(),
             next_id: 0,
             retry_at: Instant::now(),
+            heard_at: Instant::now(),
+            pinged_at: Instant::now(),
+            ping_every,
+            silence_limit,
         };
         thread::Builder::new()
             .name("walletconnect-relay".to_string())
@@ -886,6 +996,99 @@ mod tests {
         assert!(
             log.iter().any(|l| l.contains("\"result\":true")),
             "subscription must be acked"
+        );
+    }
+
+    fn reply(id: Value, result: Value) -> Message {
+        let doc = Value::object(vec![
+            ("id", id),
+            ("jsonrpc", Value::str("2.0")),
+            ("result", result),
+        ]);
+        Message::text(doc.to_json())
+    }
+
+    /// A relay whose first connection goes silent after the subscription, as a dropped network
+    /// does, and whose second one hands over what was published in between.
+    fn serve_silent_then_missed(listener: TcpListener, saw: Arc<std::sync::Mutex<Vec<String>>>) {
+        thread::spawn(move || {
+            for connection in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut ws = tungstenite::accept(stream).unwrap();
+                loop {
+                    let Ok(message) = ws.read() else { break };
+                    let Message::Text(text) = message else {
+                        continue;
+                    };
+                    let doc = json::parse(text.as_str()).unwrap();
+                    let method = doc
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    saw.lock().unwrap().push(format!("{connection}:{method}"));
+                    let id = doc.get("id").unwrap().clone();
+                    match (connection, method.as_str()) {
+                        (_, "irn_subscribe") => ws.send(reply(id, Value::str("sub"))).unwrap(),
+                        (0, "irn_batchFetchMessages") => {
+                            let empty = r#"{"messages":[],"hasMore":false}"#;
+                            ws.send(reply(id, json::parse(empty).unwrap())).unwrap();
+                            break;
+                        }
+                        (_, "irn_batchFetchMessages") => {
+                            let found = r#"{"messages":[{"topic":"topic-a","message":"missed","publishedAt":1,"tag":1108}],"hasMore":false}"#;
+                            ws.send(reply(id, json::parse(found).unwrap())).unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+                if connection == 0 {
+                    // Silent from here on: no pongs, no messages, no close.
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_secs(30));
+                        drop(ws);
+                    });
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_silent_connection_is_replaced_and_missed_messages_are_fetched() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = ws_url(&listener);
+        let saw = Arc::new(std::sync::Mutex::new(vec![]));
+        serve_silent_then_missed(listener, saw.clone());
+        let relay = WsRelay::with_heartbeat(
+            RelayConfig {
+                url,
+                project_id: "proj-123".to_string(),
+            },
+            Duration::from_millis(200),
+            Duration::from_millis(800),
+        );
+        relay.subscribe("topic-a").unwrap();
+        let got = relay
+            .recv(Duration::from_secs(10))
+            .expect("the missed message");
+        assert_eq!(
+            got,
+            Inbound {
+                topic: "topic-a".into(),
+                message: "missed".into(),
+                tag: 1108
+            }
+        );
+        let log = saw.lock().unwrap().clone();
+        assert_eq!(
+            log,
+            [
+                "0:irn_subscribe",
+                "0:irn_batchFetchMessages",
+                "1:irn_subscribe",
+                "1:irn_batchFetchMessages"
+            ],
+            "resubscribed on the new connection"
         );
     }
 

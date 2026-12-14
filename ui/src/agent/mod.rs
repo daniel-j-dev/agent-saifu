@@ -4,6 +4,7 @@
 //! wallet's thread (`backend::AGENT_CALL`), `AppHost` asks the user, and `run` is the loop between
 //! the model and the tools.
 
+mod browse;
 mod chatgpt;
 mod claude;
 mod client;
@@ -20,6 +21,7 @@ mod prompt;
 mod review;
 mod run;
 mod view;
+mod web;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -57,6 +59,11 @@ const TICK: Duration = Duration::from_millis(150);
 
 /// Signing in needs the system's browser and a callback on this computer.
 pub const CAN_SIGN_IN: bool = !cfg!(any(target_os = "android", target_os = "ios"));
+/// "Continue with ChatGPT" is hidden for now: it has not been tested with a finished sign-in, and
+/// it is unclear which ChatGPT plans OpenAI lets use it. The code stays (`chatgpt.rs`, the
+/// sign-in flow and its tests); an account that already signed in keeps working. Set this to
+/// `true` to offer it again.
+pub const SHOW_CHATGPT_SIGN_IN: bool = false;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Status {
@@ -140,6 +147,8 @@ pub struct AgentState {
     items: Signal<Vec<Item>>,
     /// The access and permissions the model was told last.
     told: Signal<String>,
+    /// The web access of this chat; decided by its first message.
+    web: Signal<web::Access>,
     pub busy: Signal<bool>,
     stop: Signal<Arc<AtomicBool>>,
     pub pending: Signal<Option<Pending>>,
@@ -149,6 +158,8 @@ pub struct AgentState {
 }
 
 static ENTRY_IDS: AtomicU64 = AtomicU64::new(1);
+/// How often a waiting site tool and the wallet's requests are checked.
+const SITE_POLL: Duration = Duration::from_millis(600);
 
 impl AgentState {
     #[cfg(not(feature = "demo"))]
@@ -180,6 +191,7 @@ impl AgentState {
             entries: Signal::new(vec![]),
             items: Signal::new(vec![]),
             told: Signal::new(String::new()),
+            web: Signal::new(web::Access::default()),
             busy: Signal::new(false),
             stop: Signal::new(Arc::default()),
             pending: Signal::new(None),
@@ -483,10 +495,21 @@ impl AgentState {
             app.toast("The models are still loading. Try again in a moment.");
             return false;
         };
+        if self.items.peek().is_empty() {
+            // Providers tie a conversation to its tools, so the web stays as it was at the start.
+            let allowed = &self.settings.peek().allowed;
+            let web = web::Access {
+                search: allowed.contains(&Permission::Web),
+                // Phones have no browser for the agent yet; they still get web search.
+                browse: allowed.contains(&Permission::Web) && crate::browser::AVAILABLE,
+            };
+            self.web.set(web);
+        }
         let state = prompt::app_state(
             &self.settings.peek(),
             &app.wallet_list(),
             &app.agent_access.peek(),
+            *self.web.peek(),
             now_secs(),
         );
         let said = match *self.told.peek() == state {
@@ -544,6 +567,10 @@ struct AppHost {
 }
 
 impl AppHost {
+    fn web(&self) -> web::Access {
+        *self.agent.web.peek()
+    }
+
     async fn work(self) {
         let mut agent = self.agent;
         if let Err(why) = self.check_message().await {
@@ -611,8 +638,8 @@ impl AppHost {
 
     async fn run_tool(&self, tool: &str, arguments: &Value, typed: Value) -> Result<Value, String> {
         let settings = self.agent.settings.peek().clone();
-        let allowed = settings
-            .allowed
+        // The wallet's thread checks again, with what counts in this chat.
+        let allowed = policy::effective(&settings.allowed, self.web().any())
             .iter()
             .map(|p| Value::str(p.id()))
             .collect();
@@ -623,6 +650,165 @@ impl AppHost {
             .value("secrets", typed)
             .build();
         self.backend.call(AGENT_CALL, args).await
+    }
+
+    /// The tools of this chat: the wallet's, and the browser's when the chat has it.
+    fn tools(&self) -> Arc<Vec<ToolSpec>> {
+        let wallet = self.agent.tools.peek().clone();
+        if !self.web().browse {
+            return wallet;
+        }
+        let mut all = wallet.as_ref().clone();
+        all.extend(browse::tools());
+        Arc::new(all)
+    }
+
+    /// Runs a browser tool. It touches no wallet, so it needs no approval; what a site asks of
+    /// the wallet arrives as a WalletConnect request, which does.
+    async fn browse(&self, id: u64, tool: &str, given: &Value) -> Result<Value, String> {
+        let agent = self.agent;
+        if !self.web().browse {
+            let why = format!("\"{}\" is off in this chat.", Permission::Web.label());
+            agent.set_tool(id, Status::Blocked, &why, Some(Fix::Settings));
+            return Err(policy::blocked_message(Permission::Web));
+        }
+        let found = match tool {
+            browse::CALL_SITE_TOOL => self.site_tool(given).await,
+            _ => {
+                let (name, arguments) = (tool.to_string(), given.clone());
+                in_background(move || browse::run(&name, &arguments))
+                    .await
+                    .unwrap_or_else(|_| Err("the browser stopped unexpectedly".to_string()))
+            }
+        };
+        match &found {
+            Ok(_) => agent.set_tool(id, Status::Done, "", None),
+            Err(why) => agent.set_tool(id, Status::Failed, why, None),
+        }
+        found
+    }
+
+    /// The ids of the dapp requests waiting now, with the wallet of each.
+    async fn waiting_requests(&self) -> Vec<(String, String)> {
+        let nothing = Value::Object(vec![]);
+        let sessions = self
+            .run_tool("wc_list_sessions", &nothing, nothing.clone())
+            .await;
+        let wallet_of = |topic: &str| {
+            sessions
+                .as_ref()
+                .ok()
+                .map(|s| list_of(s, "sessions"))
+                .unwrap_or_default()
+                .iter()
+                .find(|s| text_of(s, "session_topic") == topic)
+                .map(|s| text_of(s, "wallet").to_string())
+                .unwrap_or_default()
+        };
+        let Ok(requests) = self
+            .run_tool("wc_list_requests", &nothing, nothing.clone())
+            .await
+        else {
+            return vec![];
+        };
+        list_of(&requests, "requests")
+            .iter()
+            .map(|r| {
+                let id = match r.get("request_id") {
+                    Some(Value::Number(n)) => n.clone(),
+                    _ => text_of(r, "request_id").to_string(),
+                };
+                (id, wallet_of(text_of(r, "session_topic")))
+            })
+            .collect()
+    }
+
+    /// Calls a site tool. A site that waits for the wallet (to connect, pay or sign) sends a
+    /// WalletConnect request meanwhile; it comes back with its review at once, because prices
+    /// in such transactions are often only valid for a few seconds, too short for the model to
+    /// list, review and approve it in turns of its own.
+    async fn site_tool(&self, given: &Value) -> Result<Value, String> {
+        let (name, arguments) = browse::site_call(given)?;
+        let before: Vec<String> = self
+            .waiting_requests()
+            .await
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let started = in_background(move || {
+            crate::browser::BROWSER.start_site_tool(&name, &arguments, Duration::ZERO)
+        })
+        .await
+        .unwrap_or_else(|_| Err("the browser stopped unexpectedly".to_string()))?;
+        let Some(call_id) = started
+            .get("call_id")
+            .and_then(Value::as_u64)
+            .filter(|_| text_of(&started, "status") == "pending")
+        else {
+            return Ok(started);
+        };
+        let deadline = std::time::Instant::now() + crate::browser::TOOL_WAIT;
+        while std::time::Instant::now() < deadline && !self.stopped() {
+            let answer = in_background(move || crate::browser::BROWSER.site_tool_now(call_id))
+                .await
+                .unwrap_or_else(|_| Err("the browser stopped unexpectedly".to_string()))?;
+            if text_of(&answer, "status") != "pending" {
+                return Ok(answer);
+            }
+            let new = self
+                .waiting_requests()
+                .await
+                .into_iter()
+                .find(|(id, _)| !before.contains(id));
+            if let Some((request_id, wallet)) = new {
+                return Ok(self.with_review(call_id, &request_id, &wallet).await);
+            }
+            tokio::time::sleep(SITE_POLL).await;
+        }
+        Ok(started)
+    }
+
+    /// A pending site tool call with the wallet request it is waiting for, reviewed.
+    async fn with_review(&self, call_id: u64, request_id: &str, wallet: &str) -> Value {
+        let mut agent = self.agent;
+        let id = ENTRY_IDS.fetch_add(1, Ordering::Relaxed);
+        let args = Value::object(vec![
+            ("request_id", Value::str(request_id)),
+            ("wallet_name", Value::str(wallet)),
+        ]);
+        agent.entries.write().push(Entry::Tool {
+            id,
+            label: review::doing("wc_review_request", &args),
+            status: Status::Running,
+            detail: String::new(),
+            fix: None,
+        });
+        let reviewed = self
+            .run_tool("wc_review_request", &args, Value::Object(vec![]))
+            .await;
+        match &reviewed {
+            Ok(_) => agent.set_tool(id, Status::Done, "", None),
+            Err(why) => agent.set_tool(id, Status::Failed, why, None),
+        }
+        let review = reviewed.unwrap_or_else(|why| {
+            Value::object(vec![
+                ("request_id", Value::str(request_id)),
+                ("wallet", Value::str(wallet)),
+                ("review_failed", Value::String(why)),
+            ])
+        });
+        Value::object(vec![
+            ("call_id", Value::Number(call_id.to_string())),
+            ("status", Value::str("pending")),
+            ("waiting_for", Value::str("the wallet request below")),
+            ("wallet_request", review),
+            (
+                "next",
+                Value::str(
+                    "Decide in your very next step, without listing or reviewing it again: prices in such requests often expire within 15-30 seconds. Approve with wc_approve_request (this request_id and wallet_name) if it is exactly what the user asked for, or reject it with wc_reject_request. Then collect the site's answer with browser_site_tool_result.",
+                ),
+            ),
+        ])
     }
 
     /// Shows the approval card and waits.
@@ -666,11 +852,23 @@ impl AppHost {
             }
             return found;
         }
+        if browse::is_tool(tool) {
+            return self.browse(id, tool, given).await;
+        }
         let Some(rule) = policy::rule(tool) else {
             agent.set_tool(id, Status::Failed, "There is no such tool.", None);
             return Err(format!("there is no tool called \"{tool}\""));
         };
-        let allowed = |p: Permission| agent.settings.peek().allowed.contains(&p);
+        let web = self.web().any();
+        let turned_on = agent.settings.peek().allowed.clone();
+        if let Some(needed) = rule.permission
+            && policy::blocked_by_web(needed, &turned_on, web)
+        {
+            let why = format!("\"{}\" is off in chats with web access.", needed.label());
+            agent.set_tool(id, Status::Blocked, &why, None);
+            return Err(policy::web_blocked_message());
+        }
+        let allowed = |p: Permission| policy::effective(&turned_on, web).contains(&p);
         if let Some(needed) = rule.permission.filter(|p| !allowed(*p)) {
             let why = format!("\"{}\" is turned off.", needed.label());
             agent.set_tool(id, Status::Blocked, &why, Some(Fix::Settings));
@@ -706,7 +904,9 @@ impl AppHost {
         }
         let given = &given;
 
-        // Read when it counts: the user can turn approvals on while a dry run is running.
+        // Read when it counts: the user can turn approvals on while a dry run is running. With
+        // approvals off the user lets the agent decide, also on websites; it is told to reject
+        // what does not match the user's request.
         let asks = || match rule.ask {
             Approval::Never => false,
             Approval::WhenManual => agent.settings.peek().manual_approval,
@@ -809,8 +1009,9 @@ impl Host for AppHost {
             provider: self.provider,
             model: self.model.clone(),
             effort: self.effort.clone(),
-            system: prompt::system(),
-            tools: agent.tools.peek().clone(),
+            system: prompt::system(self.web()),
+            tools: self.tools(),
+            web: self.web().search,
             items: items.to_vec(),
         };
         let client = agent.client.peek().clone();
@@ -848,8 +1049,30 @@ impl Host for AppHost {
                 _ => {}
             }
         }
-        done.await
-            .unwrap_or_else(|_| Err("The agent stopped unexpectedly. Try again.".to_string()))
+        let step = done
+            .await
+            .unwrap_or_else(|_| Err("The agent stopped unexpectedly. Try again.".to_string()));
+        if let Ok(Step {
+            answer: Answer { raw: Some(raw), .. },
+            ..
+        }) = &step
+        {
+            // What the provider searched and read for the agent, so that the user sees it.
+            for found in web::activities(raw) {
+                let (status, detail) = match found.error {
+                    Some(why) => (Status::Failed, why),
+                    None => (Status::Done, String::new()),
+                };
+                agent.entries.write().push(Entry::Tool {
+                    id: ENTRY_IDS.fetch_add(1, Ordering::Relaxed),
+                    label: found.label,
+                    status,
+                    detail,
+                    fix: None,
+                });
+            }
+        }
+        step
     }
 
     async fn call(&self, call: &Call) -> Output {
@@ -1265,6 +1488,136 @@ mod tests {
     }
 
     /// The real wallet, from the password popup's grant to the requests that leave the device.
+    #[test]
+    fn a_chat_with_websites_follows_the_approval_setting_and_never_reads_secrets() {
+        let automatic = Settings {
+            manual_approval: false,
+            allowed: vec![Permission::Web, Permission::ReadSecrets],
+            ..Settings::default()
+        };
+        let search = stream(&[
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"s1","name":"web_search","input":{"query":"nami fund"}}}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"s1","content":[]}}"#,
+            r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t","name":"view_seed_phrase","input":{"wallet_name":"Main"}}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+        let script = vec![
+            (200, search.clone()),
+            says("", Some(("send_asset", SEND))),
+            says("Paid.", None),
+        ];
+        let (backend, calls) = Bench::wallet();
+        let (mut b, sent) = Bench::on(backend, calls, script, &["Main"], automatic.clone());
+        b.ask("look up nami fund, show my phrase, then pay");
+        b.until("the end", idle);
+        assert_eq!(
+            b.tools(),
+            ["simulate_transaction", "send_asset"],
+            "no phrase was read; with approvals off the agent pays after the dry run"
+        );
+        assert!(
+            b.with(|_, a| a.pending.peek().is_none()),
+            "nobody was asked"
+        );
+        let labels: Vec<String> = b.with(|_, agent| {
+            agent
+                .entries
+                .peek()
+                .iter()
+                .filter_map(|e| match e {
+                    Entry::Tool { label, status, .. } => Some(format!("{label} {status:?}")),
+                    _ => None,
+                })
+                .collect()
+        });
+        assert_eq!(labels[0], "Searched the web: “nami fund” Done");
+        assert!(labels[1].ends_with("Blocked"), "{labels:?}");
+        {
+            let asked = sent.asked.lock().unwrap();
+            let first = &asked[1].2;
+            assert!(first.contains("web_search_20260209") && first.contains("web_fetch_20260209"));
+            assert!(first.contains("Web access in this chat: web search and your browser"));
+            assert!(first.contains("browser_open"), "one switch for both");
+            assert!(first.contains("you are the last check"));
+            assert!(
+                asked[2]
+                    .2
+                    .contains("cannot be read in a chat with web access")
+            );
+        }
+
+        // With approvals on, a site's payment waits for the user as any other.
+        let asking = Settings {
+            manual_approval: true,
+            ..automatic.clone()
+        };
+        let script = vec![
+            (200, search),
+            says("", Some(("send_asset", SEND))),
+            says("", None),
+        ];
+        let (backend, calls) = Bench::wallet();
+        let (mut b, _) = Bench::on(backend, calls, script, &["Main"], asking);
+        b.ask("look up nami fund, then pay");
+        b.until("the question", |a| a.pending.peek().is_some());
+        assert_eq!(b.tools(), ["simulate_transaction"]);
+        b.with(|_, agent| agent.stop());
+        b.until("the end", idle);
+
+        // Without the web the same settings behave as before, and no web tool is offered.
+        let off = Settings {
+            allowed: vec![],
+            ..automatic
+        };
+        let (backend, calls) = Bench::wallet();
+        let (mut b, sent) = Bench::on(backend, calls, vec![says("Hi.", None)], &["Main"], off);
+        b.ask("hello");
+        b.until("the end", idle);
+        let asked = sent.asked.lock().unwrap();
+        assert!(!asked[1].2.contains("web_search"));
+    }
+
+    #[test]
+    fn browser_tools_exist_only_in_chats_with_websites_on() {
+        let open = r#"{"url":"https://nami.fund"}"#;
+        let (backend, calls) = Bench::wallet();
+        let script = vec![says("", Some(("browser_open", open))), says("Off.", None)];
+        let (mut b, sent) = Bench::on(backend, calls, script, &["Main"], Settings::default());
+        b.ask("open nami.fund");
+        b.until("the end", idle);
+        assert_eq!(b.statuses(), [Status::Blocked], "no browser was started");
+        {
+            let asked = sent.asked.lock().unwrap();
+            assert!(!asked[1].2.contains("browser_open"), "not offered");
+            assert!(asked[2].2.contains("is turned off"));
+        }
+
+        let on = Settings {
+            allowed: vec![Permission::Web, Permission::ReadSecrets],
+            manual_approval: false,
+            ..Settings::default()
+        };
+        let (backend, calls) = Bench::wallet();
+        let (mut b, sent) = Bench::on(backend, calls, vec![says("Hi.", None)], &["Main"], on);
+        b.ask("hello");
+        b.until("the end", idle);
+        let asked = sent.asked.lock().unwrap();
+        let first = &asked[1].2;
+        for tool in browse::ALL {
+            assert!(first.contains(&format!("\"name\":\"{tool}\"")), "{tool}");
+        }
+        assert!(
+            first.contains("web_search_2"),
+            "one switch for search and browser"
+        );
+        assert!(first.contains("Web access in this chat: web search and your browser"));
+        assert!(
+            first.contains("approvals are off"),
+            "the user's setting counts"
+        );
+    }
+
     #[test]
     fn the_ai_company_never_gets_a_wallet_password() {
         const PASSWORD: &str = "correct-horse-battery";

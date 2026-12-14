@@ -7,9 +7,11 @@ use dioxus::prelude::*;
 use super::markdown::Markdown;
 use super::model::{Model, Provider};
 use super::openai::USAGE_URL;
-use super::policy::{Permission, SecretInput};
+use super::policy::{self, Permission, SecretInput};
 use super::review;
-use super::{AgentState, CAN_SIGN_IN, Decision, Entry, Fix, Pending, SignIn, Status};
+use super::{
+    AgentState, CAN_SIGN_IN, Decision, Entry, Fix, Pending, SHOW_CHATGPT_SIGN_IN, SignIn, Status,
+};
 use crate::fmt::{chain_symbol, trim_amount};
 use crate::model::{strings, text};
 use crate::state::{AppState, Sheet};
@@ -74,7 +76,7 @@ fn Connect() -> Element {
     let connected = agent.accounts.read().connected.clone();
     let mut open = use_signal(|| None::<Provider>);
     rsx! {
-        if CAN_SIGN_IN && !connected.contains(&Provider::ChatGpt) {
+        if CAN_SIGN_IN && SHOW_CHATGPT_SIGN_IN && !connected.contains(&Provider::ChatGpt) {
             ChatGptSignIn {}
         }
         for provider in [Provider::OpenAi, Provider::Claude] {
@@ -193,6 +195,85 @@ const TO_CARD: &str =
     "document.querySelector('.approval')?.scrollIntoView({ block: 'start', behavior: 'smooth' });";
 const TO_END: &str = "const b = document.scrollingElement; if (b) b.scrollTop = b.scrollHeight;";
 
+/// Tells the app whether the chat bar has scrolled out of sight. One listener at a time, also
+/// when the chat is shown again.
+const WATCH_BAR: &str = r#"
+    const check = () => {
+        const bar = document.querySelector('.chat-bar-spot');
+        const gone = bar ? bar.getBoundingClientRect().bottom < 0 : false;
+        if (gone !== window.__saifuBarGone) {
+            window.__saifuBarGone = gone;
+            dioxus.send(gone);
+        }
+    };
+    if (window.__saifuBarWatch) {
+        window.removeEventListener('scroll', window.__saifuBarWatch);
+        window.removeEventListener('resize', window.__saifuBarWatch);
+    }
+    window.__saifuBarWatch = check;
+    window.__saifuBarGone = undefined;
+    window.addEventListener('scroll', check, { passive: true });
+    window.addEventListener('resize', check, { passive: true });
+    check();
+    await new Promise(() => {});
+"#;
+
+/// The model, the wallet access, the wallet list and a new chat; above the chat, and over it on
+/// request once the chat has scrolled.
+#[component]
+fn ChatBar(provider: Provider, floating: bool) -> Element {
+    let app = use_context::<AppState>();
+    let agent = use_context::<AgentState>();
+    let access = app.agent_access.read().len();
+    let busy = *agent.busy.read();
+    let empty = agent.entries.read().is_empty();
+    let models = agent.models.read().get(&provider).cloned();
+    let model = agent.model(provider);
+    rsx! {
+        div { class: "chat-bar",
+            button { class: "pill", onclick: move |_| app.open(Sheet::AgentSettings),
+                match (&model, &models) {
+                    (Some(m), _) => rsx! {
+                        "{m.name}"
+                        Caret {}
+                    },
+                    (None, Some(Err(_))) => rsx! {
+                        "Model unavailable"
+                        Caret {}
+                    },
+                    _ => rsx! { "Loading models…" },
+                }
+            }
+            button { class: "pill", onclick: move |_| app.open(Sheet::AgentSettings),
+                match access {
+                    0 => rsx! { "No wallet access" },
+                    1 => rsx! { "1 wallet" },
+                    n => rsx! { "{n} wallets" },
+                }
+            }
+            span { class: "spacer" }
+            // In place, the app's header above has this button already.
+            if floating {
+                button {
+                    class: "icon-btn",
+                    aria_label: "Manage wallets",
+                    title: "Manage wallets",
+                    onclick: move |_| app.open(Sheet::Wallets),
+                    "▦"
+                }
+            }
+            button {
+                class: "icon-btn",
+                aria_label: "New chat",
+                title: "New chat",
+                disabled: busy || empty,
+                onclick: move |_| agent.new_chat(),
+                "＋"
+            }
+        }
+    }
+}
+
 #[component]
 fn Chat(provider: Provider) -> Element {
     let app = use_context::<AppState>();
@@ -212,32 +293,42 @@ fn Chat(provider: Provider) -> Element {
             document::eval(TO_CARD);
         }
     });
+    // Whether the bar has scrolled out of sight, and whether the user opened it over the chat.
+    let mut away = use_signal(|| false);
+    let mut shown = use_signal(|| false);
+    use_future(move || async move {
+        let mut watch = document::eval(WATCH_BAR);
+        while let Ok(gone) = watch.recv::<bool>().await {
+            if *away.peek() != gone {
+                away.set(gone);
+            }
+            if !gone && *shown.peek() {
+                shown.set(false);
+            }
+        }
+    });
     let models = agent.models.read().get(&provider).cloned();
-    let model = agent.model(provider);
     let writing = matches!(entries.last(), Some(Entry::Agent(_)));
     rsx! {
-        div { class: "chat-bar",
-            button { class: "pill", onclick: move |_| app.open(Sheet::AgentSettings),
-                match (&model, &models) {
-                    (Some(m), _) => rsx! { "{m.name} ⌄" },
-                    (None, Some(Err(_))) => rsx! { "Model unavailable ⌄" },
-                    _ => rsx! { "Loading models…" },
+        div { class: "chat-bar-spot",
+            ChatBar { provider, floating: false }
+        }
+        if *away.read() {
+            div { class: "chat-float",
+                if *shown.read() {
+                    div { class: "chat-float-panel",
+                        ChatBar { provider, floating: true }
+                    }
                 }
-            }
-            button { class: "pill", onclick: move |_| app.open(Sheet::AgentSettings),
-                match access {
-                    0 => rsx! { "No wallet access" },
-                    1 => rsx! { "1 wallet" },
-                    n => rsx! { "{n} wallets" },
+                button {
+                    class: "chat-float-toggle",
+                    aria_label: if *shown.read() { "Hide the chat bar" } else { "Show the chat bar" },
+                    title: if *shown.read() { "Hide the chat bar" } else { "Show the chat bar" },
+                    aria_expanded: "{shown}",
+                    onclick: move |_| shown.toggle(),
+                    // One glyph, turned over when open: "⌃" sits high in most fonts.
+                    span { class: if *shown.read() { "chevron open" } else { "chevron" }, "⌄" }
                 }
-            }
-            button {
-                class: "icon-btn",
-                aria_label: "New chat",
-                title: "New chat",
-                disabled: busy || entries.is_empty(),
-                onclick: move |_| agent.new_chat(),
-                "＋"
             }
         }
         if let Some(Err(why)) = &models {
@@ -618,10 +709,12 @@ pub fn AgentSettingsSheet() -> Element {
         .and_then(|p| settings.efforts.get(&p).cloned())
         .filter(|e| efforts.contains(e))
         .unwrap_or_default();
-    let missing = Provider::ALL
-        .into_iter()
-        .any(|p| !accounts.connected.contains(&p) && (p != Provider::ChatGpt || CAN_SIGN_IN));
+    let missing = Provider::ALL.into_iter().any(|p| {
+        !accounts.connected.contains(&p)
+            && (p != Provider::ChatGpt || (CAN_SIGN_IN && SHOW_CHATGPT_SIGN_IN))
+    });
     let secrets_on = settings.allowed.contains(&Permission::ReadSecrets);
+    let web_on = settings.allowed.iter().any(|p| policy::is_web(*p));
     rsx! {
         SheetFrame { title: "Agent settings",
             if let Some(provider) = provider {
@@ -719,7 +812,7 @@ pub fn AgentSettingsSheet() -> Element {
                 onchange: move |on| agent.change(app, |s| s.manual_approval = on),
             }
             if !settings.manual_approval {
-                Notice { warn: true, "⚠  The agent confirms transactions itself. A mistake, or a trick hidden in a token or an app, can cost you everything in the wallets above. Only use this with small amounts." }
+                Notice { warn: true, "⚠  The agent confirms transactions itself. A mistake, or a trick hidden in a token, an app or a website, can cost you everything in the wallets above. Only use this with small amounts." }
             }
             for permission in Permission::ALL {
                 Toggle {
@@ -727,15 +820,26 @@ pub fn AgentSettingsSheet() -> Element {
                     label: permission.label(),
                     detail: permission.detail(),
                     on: settings.allowed.contains(&permission),
-                    onchange: move |on| agent.change(app, |s| {
-                        s.allowed.retain(|p| *p != permission);
-                        if on {
-                            s.allowed.push(permission);
+                    onchange: move |on| {
+                        agent.change(app, |s| {
+                            s.allowed.retain(|p| *p != permission);
+                            if on {
+                                s.allowed.push(permission);
+                            }
+                        });
+                        // A chat keeps the tools it started with.
+                        if policy::is_web(permission) {
+                            agent.new_chat();
                         }
-                    }),
+                    },
                 }
             }
-            if secrets_on {
+            if web_on && crate::browser::AVAILABLE {
+                Notice { "The agent can search the web and open sites in its own browser on this device, click through them and connect your wallets with WalletConnect. Recovery phrases and keys stay closed in these chats. What sites ask of your wallets follows \"Approve every transaction\": with it off, the agent decides and rejects what you did not ask for." }
+            } else if web_on {
+                Notice { "The agent can search and read web pages through the AI company. Recovery phrases and keys stay closed in these chats. To connect a dapp, copy the dapp's WalletConnect link into the chat." }
+            }
+            if secrets_on && !web_on {
                 Notice { warn: true, "⚠  The agent can ask to read recovery phrases and keys. If you approve, they are sent to the AI company." }
             }
 

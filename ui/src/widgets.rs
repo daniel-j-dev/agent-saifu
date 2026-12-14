@@ -6,11 +6,12 @@ use agent_saifu_core::json::Value;
 use agent_saifu_core::service::max_native_warning;
 use dioxus::prelude::*;
 
-use crate::backend::Backend;
+use crate::backend::{Args, Backend, LOCKED, PREVIEW, UNLOCK};
 use crate::fmt::{
     BETA_HINT, MAX_TEXT, humanize_key, is_max, is_test_network, network_label, quantum_label,
 };
 use crate::images::native_icon;
+use crate::model::parse_balances;
 use crate::state::AppState;
 
 #[derive(Clone, PartialEq, Debug)]
@@ -92,6 +93,57 @@ pub fn run_tool(
             Err(message) => task.set(Task::Failed(message)),
         }
     });
+}
+
+/// Previews a payment (`simulate_transaction`) or a swap (`get_swap_quote`) from the wallet's
+/// public side, so no password is needed. `arguments` are the tool's, without a password. A
+/// wallet that is still locked is unlocked once with `unlock_with` first, which also shows its
+/// balances; nothing is signed either way.
+pub fn run_preview(
+    state: AppState,
+    mut task: Signal<Task>,
+    wallet: &str,
+    tool: &'static str,
+    arguments: Value,
+    unlock_with: Option<String>,
+    on_ok: impl FnOnce(&Value) + 'static,
+) {
+    if task.peek().is_busy() {
+        return;
+    }
+    task.set(Task::Busy);
+    let backend = consume_context::<Backend>();
+    let wallet = wallet.to_string();
+    spawn(async move {
+        if let Some(password) = unlock_with {
+            let args = Args::new()
+                .text("wallet_name", &wallet)
+                .text("password", &password)
+                .build();
+            match backend.call(UNLOCK, args).await {
+                Ok(answer) => state.store_snapshot(parse_balances(&wallet, &answer)),
+                Err(message) => return task.set(Task::Failed(message)),
+            }
+        }
+        let args = Args::new()
+            .text("wallet_name", &wallet)
+            .text("tool", tool)
+            .value("arguments", arguments)
+            .build();
+        match backend.call(PREVIEW, args).await {
+            Ok(answer) => {
+                on_ok(&answer);
+                task.set(Task::Done(answer));
+            }
+            Err(message) => task.set(Task::Failed(message)),
+        }
+    });
+}
+
+/// Whether a preview failed because the wallet's public side is not known: it then needs its
+/// password once.
+pub fn preview_found_it_locked(task: &Task) -> bool {
+    matches!(task, Task::Failed(message) if message == LOCKED)
 }
 
 /// Shows progress or the error of a task; nothing otherwise.
@@ -442,16 +494,60 @@ pub fn Intro(title: String, subtitle: String) -> Element {
     }
 }
 
+/// The Saifu mark: a simple wallet whose clasp is a triangle pointing right, a wallet that acts
+/// by itself. The same drawing as `assets/icons/saifu.svg`, the app's icon.
+#[component]
+pub fn Logo(size: u32) -> Element {
+    rsx! {
+        svg {
+            class: "logo",
+            view_box: "0 0 64 64",
+            width: "{size}",
+            height: "{size}",
+            "aria-hidden": "true",
+            rect { width: "64", height: "64", rx: "15", fill: "#254c39" }
+            rect { x: "15", y: "13", width: "30", height: "12", rx: "4", fill: "#9fb86a" }
+            rect { x: "10", y: "19", width: "44", height: "32", rx: "8", fill: "#dcf393" }
+            rect { x: "33", y: "26.5", width: "25", height: "17", rx: "6", fill: "#254c39" }
+            path {
+                d: "M40.5 29.5v11l9-5.5Z",
+                fill: "#dcf393",
+                stroke: "#dcf393",
+                stroke_width: "1.6",
+                stroke_linejoin: "round",
+            }
+        }
+    }
+}
+
+/// The small "opens a list" chevron after a button's text. Drawn rather than typed: "⌄" sits
+/// low in most fonts.
+#[component]
+pub fn Caret() -> Element {
+    rsx! {
+        svg { class: "caret", view_box: "0 0 12 12", "aria-hidden": "true",
+            path { d: "M3 4.5 6 7.5 9 4.5" }
+        }
+    }
+}
+
 #[component]
 pub fn LinkRow(
     icon: String,
     title: String,
     subtitle: String,
     onclick: EventHandler<MouseEvent>,
+    /// Shows the Saifu mark instead of `icon`.
+    #[props(default)]
+    logo: bool,
 ) -> Element {
     rsx! {
         button { class: "list-link", onclick: move |e| onclick.call(e),
-            span { class: "listicon", "{icon}" }
+            if logo {
+                span { class: "listicon logo-icon", Logo { size: 34 } }
+            } else {
+                span { class: "listicon", "{icon}" }
+            }
             span { class: "grow",
                 strong { "{title}" }
                 span { class: "sub", "{subtitle}" }

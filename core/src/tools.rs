@@ -6,7 +6,7 @@ use crate::eth::explorer::{DEFAULT_LIMIT, HistoryKind};
 use crate::eth::networks::Network;
 use crate::json::Value;
 use crate::metadata;
-use crate::service::{BitcoinFee, IntentParams, MAX_AMOUNT, SwapParams, WalletService};
+use crate::service::{BitcoinFee, IntentParams, MAX_AMOUNT, PublicView, SwapParams, WalletService};
 use crate::sui::objects::DEFAULT_OBJECTS;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1517,6 +1517,60 @@ impl Toolbox {
                 |s| (tool.handler)(s, args),
             ),
             None => (tool.handler)(&self.service, args),
+        }
+    }
+
+    /// Previews a payment or a swap of a wallet that was unlocked before, with no password:
+    /// the answer of `simulate_transaction` or `get_swap_quote` for the same arguments without
+    /// `password`, from the wallet's public view. Nothing is signed. It runs on the wallet's
+    /// current network; `network` may name only that one. A library API for apps; no MCP tool
+    /// exposes it, so agents still need the password.
+    pub fn preview(
+        &self,
+        view: &PublicView,
+        tool: &str,
+        arguments: &Value,
+    ) -> Result<Value, String> {
+        if !matches!(arguments, Value::Object(_)) {
+            return Err("arguments must be an object".to_string());
+        }
+        let a = Args(arguments);
+        let chain = view.blockchain();
+        if let Some(asked) = a.opt_str("network")?
+            && Some(asked.trim().to_ascii_lowercase().as_str()) != view.network()
+        {
+            return Err(
+                "a preview uses the wallet's current network; switch the network first".to_string(),
+            );
+        }
+        reject_network_fee_options_for(&a, chain)?;
+        match tool {
+            "simulate_transaction" => {
+                if chain != Blockchain::Bitcoin {
+                    reject_fee_options_for(&a, chain)?;
+                }
+                let params = intent_from(&a)?;
+                let chain_id = match chain {
+                    Blockchain::Ethereum => {
+                        reject_transaction_bytes(&a)?;
+                        Some(eth_chain_id(&a)?)
+                    }
+                    _ => {
+                        reject_chain_id_for(&a, chain)?;
+                        None
+                    }
+                };
+                self.service
+                    .simulate_of_view(view, chain_id, &params, &fee_from(&a)?)
+            }
+            "get_swap_quote" => {
+                let params = swap_params(&a, false)?;
+                if chain == Blockchain::Ethereum {
+                    require_swap_chain_ids(&a)?;
+                }
+                self.service.swap_quote_of_view(view, &params)
+            }
+            other => Err(format!("\"{other}\" cannot be previewed")),
         }
     }
 

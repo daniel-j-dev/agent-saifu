@@ -558,11 +558,21 @@ impl WalletService {
     ) -> Result<Value, String> {
         let (record, vault) = self.unlock_solana(name, password)?;
         let s = self.solana_session(&vault)?;
-        let plan = self.solana_swap_plan(&s, p, false)?;
+        self.solana_swap_quote_for(record.name, &s, p)
+    }
+
+    /// `solana_swap_quote` for an address, which needs no key.
+    pub(super) fn solana_swap_quote_for(
+        &self,
+        wallet: String,
+        s: &Session<'_>,
+        p: &SwapParams,
+    ) -> Result<Value, String> {
+        let plan = self.solana_swap_plan(s, p, false)?;
         Ok(merge(
-            self.solana_swap_report(&s, &plan),
+            self.solana_swap_report(s, &plan),
             vec![
-                ("wallet", Value::String(record.name)),
+                ("wallet", Value::String(wallet)),
                 (
                     "note",
                     Value::str(

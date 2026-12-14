@@ -70,11 +70,14 @@ dependencies = [
  "agent-saifu-core",
  "dioxus",
  "futures-channel",
+ "gtk",
  "qrcode",
  "ring",
+ "tao",
  "tokio",
  "ureq",
  "webbrowser",
+ "wry",
 ]
 
 [[package]]

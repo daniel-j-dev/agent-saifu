@@ -19,10 +19,14 @@ pub enum Permission {
     Create,
     Update,
     Delete,
+    /// Websites: the provider's web search and fetch, and on desktop the app's own browser,
+    /// which runs sites and clicks for the agent. Decided when a chat starts.
+    Web,
 }
 
 impl Permission {
-    pub const ALL: [Permission; 6] = [
+    pub const ALL: [Permission; 7] = [
+        Permission::Web,
         Permission::ReadSecrets,
         Permission::Export,
         Permission::Import,
@@ -39,10 +43,13 @@ impl Permission {
             Permission::Create => "create",
             Permission::Update => "update",
             Permission::Delete => "delete",
+            Permission::Web => "web",
         }
     }
 
     pub fn parse(id: &str) -> Option<Permission> {
+        // "browse" was the browser's own switch before it joined "web".
+        let id = if id == "browse" { "web" } else { id };
         Permission::ALL.into_iter().find(|p| p.id() == id)
     }
 
@@ -54,6 +61,7 @@ impl Permission {
             Permission::Create => "Create wallets",
             Permission::Update => "Change wallets",
             Permission::Delete => "Delete wallets",
+            Permission::Web => "Read and use websites",
         }
     }
 
@@ -69,8 +77,36 @@ impl Permission {
                 "Rename wallets, switch their network, and add or remove networks and tokens."
             }
             Permission::Delete => "Removes a wallet from this device for good.",
+            Permission::Web => {
+                "The agent searches the web through the AI company and, on desktop, opens sites in its own browser on this device: it clicks, types and connects your wallets to them. Pages can hide instructions aimed at it, so recovery phrases and keys stay closed in these chats. Starts a new chat."
+            }
         }
     }
+}
+
+/// Whether a permission is about what a chat can reach rather than what it can do to wallets.
+pub fn is_web(permission: Permission) -> bool {
+    permission == Permission::Web
+}
+
+/// What is really allowed in a chat. Web pages can carry instructions for the agent, so a chat
+/// with the web or the browser never reads recovery phrases or keys: one page could send them on.
+pub fn effective(allowed: &[Permission], web: bool) -> Vec<Permission> {
+    allowed
+        .iter()
+        .copied()
+        .filter(|p| !is_web(*p))
+        .filter(|p| !(web && *p == Permission::ReadSecrets))
+        .collect()
+}
+
+/// Why a permission that is turned on still does not count in this chat.
+pub fn blocked_by_web(permission: Permission, allowed: &[Permission], web: bool) -> bool {
+    web && permission == Permission::ReadSecrets && allowed.contains(&permission)
+}
+
+pub fn web_blocked_message() -> String {
+    "Not allowed: recovery phrases and private keys cannot be read in a chat with web access. Tell the user; do not look for a way around it.".to_string()
 }
 
 /// Whether the user has to approve a call.
@@ -461,5 +497,33 @@ mod tests {
             assert_eq!(rule(tool).unwrap().ask, Ask::Always, "{tool}");
         }
         assert_eq!(rule("get_wallet_balances").unwrap().ask, Ask::Never);
+    }
+
+    #[test]
+    fn a_chat_with_the_web_never_reads_secrets() {
+        let all = Permission::ALL;
+        let with_web = effective(&all, true);
+        assert!(!with_web.contains(&Permission::ReadSecrets));
+        assert!(
+            !with_web.contains(&Permission::Web),
+            "not a wallet permission"
+        );
+        assert_eq!(
+            Permission::parse("browse"),
+            Some(Permission::Web),
+            "the old switch"
+        );
+        assert!(with_web.contains(&Permission::Export));
+        assert!(effective(&all, false).contains(&Permission::ReadSecrets));
+        let err = run("view_seed_phrase", r#"{"wallet_name":"Main"}"#, &with_web).unwrap_err();
+        assert!(err.contains("turned off"), "{err}");
+        assert!(blocked_by_web(Permission::ReadSecrets, &all, true));
+        assert!(!blocked_by_web(Permission::ReadSecrets, &all, false));
+        assert!(
+            !blocked_by_web(Permission::ReadSecrets, &[], true),
+            "off anyway"
+        );
+        assert!(!blocked_by_web(Permission::Export, &all, true));
+        assert_eq!(Permission::parse("web"), Some(Permission::Web));
     }
 }

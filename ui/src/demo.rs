@@ -9,7 +9,8 @@ use agent_saifu_core::json::{self, Value};
 
 use crate::backend::{
     AGENT_CALL, AGENT_GRANT, AGENT_HOLDS_PASSWORD, AGENT_REVOKE, AGENT_SWITCH, AGENT_TOOLS,
-    CallResult, FORGET, IMAGE, OBJECTS, REFRESH, SWITCH_NETWORK, TOKEN_ICONS, TOKEN_SEARCH, UNLOCK,
+    CallResult, FORGET, IMAGE, OBJECTS, PREVIEW, REFRESH, SWITCH_NETWORK, TOKEN_ICONS,
+    TOKEN_SEARCH, UNLOCK,
 };
 use crate::tokens::{Hit, hits_value, rank};
 
@@ -70,7 +71,7 @@ impl Engine {
             AGENT_HOLDS_PASSWORD => return Ok(Value::Bool(false)),
             AGENT_REVOKE => return Ok(parse(r#"{"status":"removed"}"#)),
             AGENT_GRANT => return self.run(UNLOCK, args),
-            AGENT_CALL => {
+            AGENT_CALL | PREVIEW => {
                 let tool = args.get("tool").and_then(Value::as_str).unwrap_or_default();
                 return self.run(tool, args.get("arguments").unwrap_or(&Value::Null));
             }

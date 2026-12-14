@@ -46,6 +46,12 @@ pub async fn answer(host: &impl Host, items: &mut Vec<Item>) -> Result<End, Stri
         };
         match stop {
             Stop::Done => {}
+            // The provider's own web tools took a break; asking again lets it go on.
+            Stop::Paused if answer.calls.is_empty() => {
+                items.push(Item::Agent(answer));
+                continue;
+            }
+            Stop::Paused => {}
             Stop::TooLong => {
                 items.push(plain(
                     format!("{} (cut off)", answer.text).trim().to_string(),
@@ -187,6 +193,20 @@ mod tests {
         assert_eq!(end, Ok(End::Answered));
         assert_eq!(*host.ran.borrow(), ["a", "b", "c"]);
         assert_eq!(items.len(), 6);
+    }
+
+    #[test]
+    fn a_paused_web_search_goes_on_without_a_new_question() {
+        let host = fake(vec![
+            says("Searching", &[], Stop::Paused),
+            says("Found it.", &[], Stop::Done),
+        ]);
+        let (end, items) = go(&host);
+        assert_eq!(end, Ok(End::Answered));
+        assert!(host.ran.borrow().is_empty());
+        assert_eq!(items.len(), 3, "the question and both parts of the answer");
+        assert!(matches!(&items[1], Item::Agent(a) if a.text == "Searching"));
+        assert!(matches!(&items[2], Item::Agent(a) if a.text == "Found it."));
     }
 
     #[test]

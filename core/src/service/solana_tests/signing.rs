@@ -475,6 +475,31 @@ fn estimating_still_works_on_a_wallet_that_cannot_afford_the_transfer() {
 }
 
 #[test]
+fn a_dry_run_from_the_public_view_needs_no_password() {
+    let f = funded();
+    pay(&f, 1_000_000_000, 5_002);
+    let params = IntentParams {
+        to: Some(key_text(2)),
+        asset: Some("native".to_string()),
+        amount: Some("1".to_string()),
+        ..IntentParams::default()
+    };
+    let unlocked = f
+        .service
+        .solana_simulate_transaction("w", PW, &params)
+        .unwrap();
+    let view = f.service.public_view("w", PW).unwrap();
+    let fee = crate::service::BitcoinFee::default();
+    assert_eq!(
+        f.service
+            .simulate_of_view(&view, None, &params, &fee)
+            .unwrap(),
+        unlocked
+    );
+    assert_eq!(f.mock.count("sendTransaction"), 0);
+}
+
+#[test]
 fn simulating_reports_balance_changes_and_never_sends() {
     let f = funded();
     pay(&f, 1_000_000_000, 5_002);

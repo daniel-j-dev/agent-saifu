@@ -36,7 +36,7 @@ pub(crate) fn wallet_gate(state: AppState, title: &str, subtitle: &str) -> Optio
     };
     Some(rsx! {
         div { class: "empty",
-            div { class: "agent-mark", "◈" }
+            div { class: "logo-hero", Logo { size: 72 } }
             h2 { "Welcome to Saifu." }
             p { class: "sub gap", "{message}" }
             button { class: "primary", onclick: move |_| state.open(Sheet::Create), "Create a wallet" }
@@ -100,14 +100,15 @@ pub fn WalletPage() -> Element {
             }
             button { class: "pill", onclick: move |_| state.open(Sheet::Wallets),
                 ChainIcon { symbol: symbol.to_string(), small: true }
-                "{chain_name} ⌄"
+                "{chain_name}"
+                Caret {}
             }
         }
         section { class: "balance-card",
             div { class: "row between",
                 span { class: "eyebrow", "{wallet.name}" }
                 button {
-                    class: "icon-btn",
+                    class: "icon-btn privacy-btn",
                     aria_label: if unlocked { "Hide balances" } else { "Show balances" },
                     onclick: move |_| {
                         if unlocked {
@@ -118,7 +119,15 @@ pub fn WalletPage() -> Element {
                             state.open(Sheet::Unlock);
                         }
                     },
-                    if unlocked { "◉" } else { "⊘" }
+                    // Drawn rather than typed: "◉" and "⊘" sit off-centre in most fonts.
+                    svg { view_box: "0 0 24 24", "aria-hidden": "true",
+                        circle { cx: "12", cy: "12", r: "8" }
+                        if unlocked {
+                            circle { class: "dot", cx: "12", cy: "12", r: "3.5" }
+                        } else {
+                            path { d: "M6.4 17.6 17.6 6.4" }
+                        }
+                    }
                 }
             }
             div { class: "balance", "{balance}" }
@@ -168,7 +177,7 @@ pub fn WalletPage() -> Element {
                     span { class: "sub", "{count}" }
                 }
             }
-            button { class: "text-btn", onclick: move |_| state.open(Sheet::Networks), "{networks_label} ⌄" }
+            button { class: "text-btn", onclick: move |_| state.open(Sheet::Networks), "{networks_label}", Caret {} }
         }
         if unlocked && has_objects {
             div { class: "segmented", role: "tablist",
@@ -287,7 +296,7 @@ pub fn ActivityPage() -> Element {
     let wallet_name = wallet.name.clone();
     rsx! {
         Intro { title: "Every move, in view.", subtitle: "A clear record of your wallet activity." }
-        button { class: "pill", onclick: move |_| state.open(Sheet::Wallets), "{wallet_name} ⌄" }
+        button { class: "pill", onclick: move |_| state.open(Sheet::Wallets), "{wallet_name}", Caret {} }
 
         if !requests.is_empty() {
             div { class: "section-head",
@@ -512,7 +521,7 @@ pub fn SettingsPage() -> Element {
         }
         p { class: "eyebrow section", "TOOLS" }
         LinkRow { icon: "⌘", title: "Advanced tools", subtitle: "Sign messages and review transactions", onclick: move |_| state.open(Sheet::Advanced) }
-        LinkRow { icon: "◈", title: "About Saifu", subtitle: "Built for you. Ready for agents.", onclick: move |_| state.open(Sheet::About) }
+        LinkRow { icon: "", logo: true, title: "About Saifu", subtitle: "Built for you. Ready for agents.", onclick: move |_| state.open(Sheet::About) }
         p { class: "demo-note", "AGENT-SAIFU · VERSION 0.0" }
     }
 }

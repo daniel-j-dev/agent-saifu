@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Saifu</title>
+  <!-- A simple wallet whose clasp is a triangle pointing right: a wallet that acts by itself. -->
+  <rect width="64" height="64" rx="15" fill="#254c39" stroke="none"/>
+  <rect x="15" y="13" width="30" height="12" rx="4" fill="#9fb86a" stroke="none"/>
+  <rect x="10" y="19" width="44" height="32" rx="8" fill="#dcf393" stroke="none"/>
+  <rect x="33" y="26.5" width="25" height="17" rx="6" fill="#254c39" stroke="none"/>
+  <path d="M40.5 29.5v11l9-5.5Z" fill="#dcf393" stroke="#dcf393" stroke-width="1.6" stroke-linejoin="round"/>
+</svg>

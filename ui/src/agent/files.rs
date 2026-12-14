@@ -87,7 +87,13 @@ impl Settings {
             allowed: list_of(v, "allowed")
                 .iter()
                 .filter_map(|p| Permission::parse(p.as_str()?))
-                .collect(),
+                // The old "web" and "browse" are one switch now.
+                .fold(vec![], |mut all, p| {
+                    if !all.contains(&p) {
+                        all.push(p);
+                    }
+                    all
+                }),
             manual_approval: v.get("approve_every_transaction") != Some(&Value::Bool(false)),
         }
     }
@@ -290,6 +296,13 @@ pub mod tests {
         .unwrap();
         let odd = files.settings();
         assert_eq!(odd.allowed, [Permission::Delete]);
+        fs::write(
+            dir.0.join("settings.json"),
+            r#"{"allowed":["web","browse","delete"]}"#,
+        )
+        .unwrap();
+        let merged = files.settings();
+        assert_eq!(merged.allowed, [Permission::Web, Permission::Delete]);
         assert!(odd.manual_approval && !odd.enabled);
     }
 

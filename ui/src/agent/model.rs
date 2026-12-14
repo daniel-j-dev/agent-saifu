@@ -98,6 +98,8 @@ pub enum Stop {
     Done,
     /// Cut off at the longest answer.
     TooLong,
+    /// The provider paused its own tools (web search) and goes on when asked again.
+    Paused,
     Refused(String),
 }
 

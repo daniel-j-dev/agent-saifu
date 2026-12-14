@@ -1279,9 +1279,19 @@ impl WalletService {
     ) -> Result<Value, String> {
         let (record, vault) = self.unlock_solana(name, password)?;
         let s = self.solana_session(&vault)?;
-        let (prepared, description, plan) = self.solana_dry_run(&s, params)?;
+        self.solana_simulate_for(record.name, &s, params)
+    }
+
+    /// `solana_simulate_transaction` for an address, which needs no key.
+    pub(super) fn solana_simulate_for(
+        &self,
+        wallet: String,
+        s: &Session<'_>,
+        params: &IntentParams,
+    ) -> Result<Value, String> {
+        let (prepared, description, plan) = self.solana_dry_run(s, params)?;
         let mut pairs = vec![
-            ("wallet", Value::String(record.name)),
+            ("wallet", Value::String(wallet)),
             ("network", Value::str(s.network.id())),
             ("success", Value::Bool(prepared.effects.succeeded())),
             (
@@ -1292,7 +1302,7 @@ impl WalletService {
                 "priority_fee_sol",
                 Value::String(tokens::format_sol(prepared.priority_fee_lamports())),
             ),
-            ("result", Self::solana_effects_json(&s, &prepared.effects)),
+            ("result", Self::solana_effects_json(s, &prepared.effects)),
             (
                 "note",
                 Value::str(

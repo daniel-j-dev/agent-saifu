@@ -1,6 +1,14 @@
 [application]
 
 [bundle]
+# Made from assets/icons/saifu.svg; see assets/icons/README.md.
+icon = [
+    "assets/icons/32x32.png",
+    "assets/icons/128x128.png",
+    "assets/icons/128x128@2x.png",
+    "assets/icons/512x512.png",
+    "assets/icons/icon.ico",
+]
 identifier = "io.github.danieljdev.agentsaifu"
 publisher = "agent-saifu"
 short_description = "All-in-one crypto wallet for agents."

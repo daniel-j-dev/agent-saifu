@@ -1181,6 +1181,39 @@ fn simulating_signs_in_memory_and_reports_what_would_happen() {
 }
 
 #[test]
+fn a_dry_run_from_the_public_view_needs_no_password_and_signs_nothing() {
+    let f = funded(vec![coin(1, 100_000)]);
+    let p = params(Some(RECIPIENT), Some("0.0005"));
+    let fee = fee_rate("2");
+    let unlocked = f
+        .service
+        .bitcoin_simulate_transaction("w", PW, &p, &fee)
+        .unwrap();
+    let view = f.service.public_view("w", PW).unwrap();
+    let preview = f.service.simulate_of_view(&view, None, &p, &fee).unwrap();
+    // Everything but what only signing tells: the txid, the measured size and the note.
+    let without = |v: &Value| match v {
+        Value::Object(pairs) => Value::Object(
+            pairs
+                .iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "txid" | "actual_vsize" | "note"))
+                .cloned()
+                .collect(),
+        ),
+        other => other.clone(),
+    };
+    assert_eq!(without(&preview), without(&unlocked));
+    assert!(preview.get("txid").is_none() && unlocked.get("txid").is_some());
+    assert!(text(&preview, &["note"]).contains("not signed"));
+    assert!(f.mock.posted().is_empty(), "nothing was sent");
+    let err = f
+        .service
+        .swap_quote_of_view(&view, &SwapParams::default())
+        .unwrap_err();
+    assert!(err.contains("cannot swap"), "{err}");
+}
+
+#[test]
 fn simulating_an_unaffordable_payment_reports_failure_instead_of_erroring() {
     let f = funded(vec![coin(1, 10_000)]);
     let none = BitcoinFee::default();
